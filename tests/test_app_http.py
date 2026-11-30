@@ -57,6 +57,90 @@ def app_snapshot(tmp_path, **domains):
     )
 
 
+async def test_native_personal_chat_uses_latest_nacos_iteration_limit(
+    storage, tmp_path, monkeypatch
+):
+    import yaml
+    from agentscope.app._service import _chat
+    from agentscope.formatter import OpenAIChatFormatter
+    from agentscope.message import TextBlock, UserMsg
+    from agentscope.model import ChatModelBase, ChatResponse
+    from config_helpers import nacos_config_envelope
+    from runtime_helpers import stub_sandbox_provider
+    from test_domain import expert
+
+    from egis_agentkit.client.nacos import NacosConfigProvider
+    from egis_agentkit.core.agent._runtime import AgentKitAgent
+
+    stub_sandbox_provider(monkeypatch)
+    monkeypatch.setenv(
+        "TEST_DOWNLOAD", "download-secret-with-more-than-thirty-two-bytes"
+    )
+    monkeypatch.setenv("TEST_MODEL_KEY", "unused-test-model-key")
+    _, _, alice, _ = await identities(storage)
+    document = app_snapshot(tmp_path).model_dump(mode="json", by_alias=True)
+    personal_settings = document["agent"]["personal"]
+    personal_settings.pop("maxIters", None)
+    limits = []
+    init_agent = AgentKitAgent.__init__
+
+    def observe_agent(agent, *args, **kwargs):
+        init_agent(agent, *args, **kwargs)
+        limits.append(agent.react_config.max_iters)
+
+    class ChatModel(ChatModelBase):
+        formatter = OpenAIChatFormatter()
+
+        async def __call__(self, messages, tools=None, tool_choice=None):
+            return ChatResponse(is_last=True, content=[TextBlock(text="收到")])
+
+    async def get_model(*_):
+        return ChatModel(None, "test", ChatModel.Parameters(), stream=False)
+
+    def read_nacos(_):
+        content = yaml.safe_dump({"agentkit": document})
+        return httpx.Response(200, json=nacos_config_envelope(content))
+
+    monkeypatch.setattr(AgentKitAgent, "__init__", observe_agent)
+    monkeypatch.setattr(_chat, "get_model", get_model)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(read_nacos)) as http:
+        nacos = NacosClient(
+            NacosBootstrap(server_url="http://registry"), http_client=http
+        )
+        config = NacosConfigProvider(nacos)
+        await config.refresh()
+        app = await build_app(
+            config, nacos, engine=storage.engine, manage_logging=False
+        )
+        async with app.router.lifespan_context(app):
+            services = app.state.egis_services
+            personal = await services.personal.get_or_add_definition(alice)
+            expert_definition = await services.agents.add_definition(alice, expert())
+            personal_session = await services.sessions.add_session(
+                alice, personal["id"], "private", name="个人助理测试"
+            )
+            expert_session = await services.sessions.add_session(
+                alice, expert_definition["id"], "private", name="专家测试"
+            )
+
+            async def run(session):
+                await app.state.chat_service.run(
+                    alice.user_id,
+                    session["session_id"],
+                    session["agent_id"],
+                    UserMsg(name="user", content="你好"),
+                )
+
+            await run(personal_session)
+            assert limits == [1000]
+            document["revision"] += 1
+            personal_settings["maxIters"] = 17
+            await config.refresh()
+            await run(personal_session)
+            await run(expert_session)
+            assert limits == [1000, 17, 50]
+
+
 @pytest.mark.asyncio
 async def test_first_login_initializes_one_default_project(
     storage, tmp_path, monkeypatch

@@ -126,6 +126,16 @@ def documents(revision=1):
     }
 
 
+@pytest.mark.parametrize("limit", [0, -1, True, "200", 1.5])
+def test_personal_iteration_limit_requires_a_positive_yaml_integer(limit):
+    from egis_agentkit.client.nacos import load_agentkit_config
+
+    document = documents()["agentkit.yaml"]
+    document["agentkit"]["agent"] = {"personal": {"maxIters": limit}}
+    with pytest.raises(NacosError, match=r"agentkit\.agent\.personal\.maxIters"):
+        load_agentkit_config(yaml.safe_dump(document))
+
+
 @pytest.mark.asyncio
 async def test_client_config_reads_envelope_and_publishes_correct_namespace_group():
     requests = []

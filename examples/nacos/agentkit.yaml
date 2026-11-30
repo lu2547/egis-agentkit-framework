@@ -9,6 +9,7 @@ agentkit:
       maxQueryLength: 500
       maxCursorLength: 2048
     personal:
+      maxIters: 1000  # 每轮回复的最大推理与工具调用迭代次数
       documents:
         templates:
           agent: agent.md

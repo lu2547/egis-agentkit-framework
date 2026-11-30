@@ -14,7 +14,11 @@ from pathlib import PurePosixPath
 from agentscope.app.storage import AgentRecord, SessionRecord
 from pydantic import SecretStr
 
-from egis_agentkit.client.nacos._settings import AccessConfig, AgentKitConfig
+from egis_agentkit.client.nacos._settings import (
+    AccessConfig,
+    AgentKitConfig,
+    PersonalConfig,
+)
 from egis_agentkit.core.agent._definition_base import AgentDefinitionBase
 from egis_agentkit.core.agent._personal_definition import PersonalDefinition
 from egis_agentkit.errors import AgentKitError, Forbidden
@@ -92,12 +96,20 @@ def build_agent_record(
     definition = scope.definition
     personal = definition["agent_type"] == "personal"
     builder = PersonalDefinition if personal else AgentDefinitionBase
-    return builder.build_agent(
+    projected = builder.build_agent(
         record.user_id,
         definition,
         record=record,
         preferences=getattr(scope, "preferences", None),
     )
+    if personal:
+        settings = (
+            scope.configuration.agent.personal
+            if scope.configuration is not None
+            else PersonalConfig()
+        )
+        projected.data.chat_config.react_config.max_iters = settings.max_iters
+    return projected
 
 
 def get_session_execution_context(

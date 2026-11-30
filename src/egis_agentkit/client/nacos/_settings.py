@@ -88,6 +88,7 @@ class PersonalDocumentsConfig(ConfigModel):
 
 
 class PersonalConfig(ConfigModel):
+    max_iters: PositiveInt = 1000
     documents: PersonalDocumentsConfig = Field(default_factory=PersonalDocumentsConfig)
 
 
