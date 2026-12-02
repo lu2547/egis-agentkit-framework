@@ -11,6 +11,7 @@ from agentscope.app.workspace_manager import WorkspaceManagerBase
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from egis_agentkit.bootstrap._demo_tools import deploy_demo_report_tools
+from egis_agentkit.bootstrap._expert_tools import deploy_expert_tools
 from egis_agentkit.bootstrap._middlewares import build_middlewares
 from egis_agentkit.bootstrap._skill_tools import deploy_skill_tools
 from egis_agentkit.client._logging import LoggingClient
@@ -296,6 +297,7 @@ def init_agentkit(
     virtual_users = VirtualUserService(storage.virtual_users)
     skill_imports = SkillImportService(storage, resources, virtual_users=virtual_users)
     deploy_skill_tools(resources.tool_registry, skill_imports)
+    deploy_expert_tools(resources.tool_registry, resources)
     services = AgentKitServices(
         users=users,
         virtual_users=virtual_users,

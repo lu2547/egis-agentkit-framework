@@ -292,8 +292,13 @@ async def test_http_identity_native_write_seal_and_real_task_files(
             identifier = controlled.json()["id"]
             catalog = (await client.get("/manager/agents")).json()
             assert set(catalog) == {"items", "next_cursor"}
+            from egis_agentkit.core.agent._expert_assistant import EXPERT_ASSISTANT_ID
             from egis_agentkit.core.skill._assistant import SKILL_ASSISTANT_ID
-            assert [item["id"] for item in catalog["items"]] == [identifier, SKILL_ASSISTANT_ID]
+            assert [item["id"] for item in catalog["items"]] == [
+                identifier,
+                EXPERT_ASSISTANT_ID,
+                SKILL_ASSISTANT_ID,
+            ]
             page = await client.get(
                 "/manager/agents", params={"type": "expert", "limit": 1}
             )
@@ -303,8 +308,12 @@ async def test_http_identity_native_write_seal_and_real_task_files(
             next_page = await client.get("/manager/agents", params={
                 "type": "expert", "limit": 1, "cursor": page.json()["next_cursor"]
             })
-            assert [item["id"] for item in next_page.json()["items"]] == [SKILL_ASSISTANT_ID]
-            assert next_page.json()["next_cursor"] is None
+            assert [item["id"] for item in next_page.json()["items"]] == [EXPERT_ASSISTANT_ID]
+            last_page = await client.get("/manager/agents", params={
+                "type": "expert", "limit": 1, "cursor": next_page.json()["next_cursor"]
+            })
+            assert [item["id"] for item in last_page.json()["items"]] == [SKILL_ASSISTANT_ID]
+            assert last_page.json()["next_cursor"] is None
             filtered = await client.get(
                 "/manager/agents",
                 params={
