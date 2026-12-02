@@ -70,6 +70,23 @@ async def test_initializes_workspace_on_nas(client, tmp_path):
     assert (tmp_path / "user/alice/session/binding-1").is_dir()
 
 
+async def test_legacy_nas_discovery_keeps_work_files_private(client, tmp_path):
+    project = ProjectFileStorage(tmp_path)
+    project.write("alice", "pid", "history/slide.pptx", b"draft")
+    project.write("alice", "pid", "deck.pptx", b"final", area="artifacts")
+    response = await client.post(
+        "/v1/nas/project/discover_deliveries",
+        json={
+            "user_id": "alice",
+            "project_id": "pid",
+            "eligible_paths": ["history/slide.pptx"],
+        },
+    )
+    assert response.status_code == 200
+    artifacts = project.list("alice", "pid", "artifacts", recursive=True)
+    assert [item["path"] for item in artifacts] == ["deck.pptx"]
+
+
 async def test_rejects_unlisted_storage_helper(client):
     response = await client.post(
         "/v1/nas/workspace/_read_root",
@@ -224,6 +241,13 @@ async def test_workspace_and_project_files_round_trip_over_http(
         assert project.scan("alice", "project-1") == {
             ("work", "data.bin"): (sha256(content).hexdigest(), 2)
         }
+        project.write("alice", "project-1", "final/deck.pptx", b"deck", area="artifacts")
+        assert project.scan("alice", "project-1", artifacts_only=True) == {
+            ("artifacts", "final/deck.pptx"): (sha256(b"deck").hexdigest(), 4)
+        }
+        selected = project.artifact_metadata("alice", "project-1", ["missing", "final/deck.pptx"])
+        assert list(selected) == ["final/deck.pptx"]
+        assert selected["final/deck.pptx"] == project.list("alice", "project-1", "artifacts", "final")[0]
         with pytest.raises(UploadNameConflict):
             project.write(
                 "alice", "project-1", "data.bin", b"overwrite", overwrite=False

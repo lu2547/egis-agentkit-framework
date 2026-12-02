@@ -752,10 +752,8 @@ async def test_file_change_observation_retains_project_identity_on_failure(tmp_p
             failing,
         ):
             pass
-    assert changes.observations == [
-        ("alice", "project-one", False),
-        ("alice", "project-one", False),
-    ]
+    assert changes.deliveries == [("alice", "project-one", "session-two", "reply-one")]
+    assert changes.observations == [("alice", "project-one", False)]
 
 
 @pytest.mark.asyncio

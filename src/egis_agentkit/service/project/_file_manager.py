@@ -22,7 +22,7 @@ from egis_agentkit.client.nacos._settings import (
     ProjectScanConfig,
     ProjectWorkbookConfig,
 )
-from egis_agentkit.errors import Conflict, Forbidden, InvalidRequest, NotFound
+from egis_agentkit.errors import Conflict, Forbidden, InvalidRequest
 from egis_agentkit.service.project._document_preview import DocumentPreviewService
 from egis_agentkit.service.project._project_manager import ProjectManager
 from egis_agentkit.storage.model import User
@@ -84,7 +84,7 @@ class ProjectFileManager:
     ):
         async with self.projects.guard(user, project_id):
             if area == "artifacts":
-                await self.observe_safe(user.user_id, project_id, discover=True)
+                await self.observe_safe(user.user_id, project_id)
             items = await asyncio.to_thread(
                 self.files.list,
                 user.user_id,
@@ -162,7 +162,6 @@ class ProjectFileManager:
     async def delete_project_file(self, user, project_id, area, path):
         """先建立基线，删除文件后保存变更。"""
         async with self.projects.guard(user, project_id):
-            # 自动交付通过删除记录识别已移除的产物。
             await self.observe(user.user_id, project_id)
             async with self.locked([project_id]):
                 await asyncio.to_thread(
@@ -240,6 +239,69 @@ class ProjectFileManager:
         """取得用于变更记录的文件指纹。"""
         return self.files.scan(user_id, project_id, limits)
 
+    async def _observe_locked(
+        self,
+        workspace,
+        user_id,
+        project_id,
+        limits,
+        *,
+        before=None,
+        session_id=None,
+        reply_id=None,
+        allow_partial=False,
+    ):
+        """保存同一范围的前后指纹；全项目超限时仍可单独核对本轮交付。"""
+        if before is None:
+            state = await workspace.scan_state(user_id, project_id)
+            if state is None:
+                return None
+            previous = state["fingerprints"]
+            initialized, has_error = state["initialized"], state["has_error"]
+            artifacts_only = False
+        else:
+            previous, artifacts_only = before
+            initialized, has_error = True, False
+
+        error = None
+        if not artifacts_only:
+            try:
+                current = await asyncio.to_thread(
+                    self.scan, user_id, project_id, limits
+                )
+            except Conflict as exc:
+                if not allow_partial:
+                    raise
+                artifacts_only, error = True, str(exc)
+        if artifacts_only:
+            current = await asyncio.to_thread(
+                self.files.scan, user_id, project_id, limits, artifacts_only=True
+            )
+            # 未扫描的输入与工作文件必须保留原指纹。
+            previous = {
+                key: value for key, value in previous.items() if key[0] == "artifacts"
+            }
+
+        changes = self._make_changes(
+            project_id,
+            previous if initialized else {**current, **previous},
+            current,
+            session_id=session_id,
+            reply_id=reply_id,
+        )
+        await workspace.save_observation(
+            user_id,
+            project_id,
+            current,
+            changes,
+            previous=previous,
+            initialized=initialized or artifacts_only,
+            has_error=has_error and not artifacts_only,
+        )
+        if error is not None:
+            await workspace.record_scan_error(user_id, project_id, error)
+        return current, artifacts_only
+
     @asynccontextmanager
     async def track_changes(self, user_id, project_id, session_id, reply_id):
         """锁内记录工具实际新增、修改、删除的文件及所属会话；此时不生成产物清单。"""
@@ -248,22 +310,8 @@ class ProjectFileManager:
         failure = None
         async with self.locked([project_id]) as workspace:
             try:
-                before = await asyncio.to_thread(self.scan, user_id, project_id, limits)
-                # 先收录工具开始前已有的变化，不把其他会话或人工操作归给当前工具。
-                scan_state = await workspace.scan_state(user_id, project_id)
-                if scan_state is None:
-                    raise NotFound("项目不存在")
-                previous = (
-                    scan_state["fingerprints"] if scan_state["initialized"] else before
-                )
-                await workspace.save_observation(
-                    user_id,
-                    project_id,
-                    before,
-                    self._make_changes(project_id, previous, before),
-                    previous=scan_state["fingerprints"],
-                    initialized=scan_state["initialized"],
-                    has_error=scan_state["has_error"],
+                before = await self._observe_locked(
+                    workspace, user_id, project_id, limits, allow_partial=True
                 )
             except Exception:
                 logging.getLogger(__name__).exception(
@@ -278,36 +326,15 @@ class ProjectFileManager:
             finally:
                 if before is not None:
                     try:
-                        after = await asyncio.to_thread(
-                            self.scan, user_id, project_id, limits
-                        )
-                        changed_work = {
-                            path
-                            for (area, path), fingerprint in after.items()
-                            if area == "work"
-                            and before.get((area, path)) != fingerprint
-                        }
-                        await asyncio.to_thread(
-                            self.files.discover_deliveries,
+                        await self._observe_locked(
+                            workspace,
                             user_id,
                             project_id,
-                            eligible_paths=changed_work,
-                            deleted_after=await workspace.deleted_artifacts(project_id),
-                            settings=settings,
-                        )
-                        current = await asyncio.to_thread(
-                            self.scan, user_id, project_id, limits
-                        )
-                        changes = self._make_changes(
-                            project_id,
-                            before,
-                            current,
+                            limits,
+                            before=before,
                             session_id=session_id,
                             reply_id=reply_id,
-                        )
-                        await workspace.save_observation(
-                            user_id, project_id, current, changes,
-                            previous=before, initialized=True, has_error=False,
+                            allow_partial=True,
                         )
                     except Exception:
                         logging.getLogger(__name__).exception(
@@ -346,76 +373,60 @@ class ProjectFileManager:
         self, user_id: str, project_id: str, session_id: str, reply_id: str
     ):
         """在结束事件发出前同步最终文件状态，并按会话与回复汇总一次产物。"""
-        await self.observe_safe(user_id, project_id)
-        async with self.locked([project_id]) as workspace:
-            if await workspace.baseline_exists(user_id, project_id) is not None:
-                await workspace.collect_reply_artifacts(
-                    project_id, session_id, reply_id
+        limits = (
+            self.config.snapshot.project.scan if self.config else ProjectScanConfig()
+        )
+        try:
+            async with self.locked([project_id]) as workspace:
+                snapshot = await self._observe_locked(
+                    workspace, user_id, project_id, limits, allow_partial=True
                 )
+                if snapshot is not None:
+                    await workspace.collect_reply_artifacts(
+                        project_id, session_id, reply_id
+                    )
+        except Exception as exc:
+            # 无法核对交付内容时保留回复，不能将陈旧指纹归给本轮。
+            await self._record_scan_failure(user_id, project_id, exc)
 
     async def reply_artifacts(self, user_id, project_id, session_id):
         """读取仍在项目目录中的该会话回复产物。"""
         rows = await self.storage.project_files.reply_artifacts(project_id, session_id)
-        files = {
-            item["path"]: item
-            for item in await asyncio.to_thread(
-                self.files.list,
-                user_id,
-                project_id,
-                "artifacts",
-                recursive=True,
-            )
-            if not item["is_directory"]
-        }
+        if not rows:
+            return []
+        paths = sorted({row["path"] for row in rows})
+        files = await asyncio.to_thread(
+            self.files.artifact_metadata, user_id, project_id, paths
+        )
         return [
             dict(files[row["path"]], area="artifacts", reply_id=row["reply_id"])
             for row in rows
             if row["path"] in files
         ]
 
-    async def observe(self, user_id, project_id, *, discover=False):
+    async def observe(self, user_id, project_id):
         """在同一把文件锁内扫描、比较并保存文件变更。"""
         settings = self.config.snapshot.project if self.config else None
         limits = settings.scan if settings else ProjectScanConfig()
         async with self.locked([project_id]) as workspace:
-            # 已删除项目的迟到扫描不能重建指纹或变更记录。
-            scan_state = await workspace.scan_state(user_id, project_id)
-            if scan_state is None:
-                return
-            if discover:
-                await asyncio.to_thread(
-                    self.files.discover_deliveries,
-                    user_id,
-                    project_id,
-                    deleted_after=await workspace.deleted_artifacts(project_id),
-                    settings=settings,
-                )
-            current = await asyncio.to_thread(self.scan, user_id, project_id, limits)
-            previous = scan_state["fingerprints"] if scan_state["initialized"] else current
-            changes = self._make_changes(project_id, previous, current)
-            await workspace.save_observation(
-                user_id, project_id, current, changes,
-                previous=scan_state["fingerprints"],
-                initialized=scan_state["initialized"], has_error=scan_state["has_error"],
-            )
+            await self._observe_locked(workspace, user_id, project_id, limits)
 
-    async def observe_safe(self, user_id, project_id, *, discover=False):
+    async def observe_safe(self, user_id, project_id):
         try:
-            await self.observe(user_id, project_id, discover=discover)
+            await self.observe(user_id, project_id)
         except Exception as exc:
-            logging.getLogger(__name__).warning(
-                "File change scan failed for project %s", project_id, exc_info=True
-            )
-            message = (
-                str(exc) if isinstance(exc, Conflict) else "文件扫描失败，请稍后重试"
-            )
-            try:
-                async with self.locked([project_id]) as workspace:
-                    await workspace.record_scan_error(user_id, project_id, message)
-            except Exception:
-                logging.getLogger(__name__).exception(
-                    "Could not persist file scan status"
-                )
+            await self._record_scan_failure(user_id, project_id, exc)
+
+    async def _record_scan_failure(self, user_id, project_id, exc):
+        logging.getLogger(__name__).warning(
+            "File change scan failed for project %s", project_id, exc_info=True
+        )
+        message = str(exc) if isinstance(exc, Conflict) else "文件扫描失败，请稍后重试"
+        try:
+            async with self.locked([project_id]) as workspace:
+                await workspace.record_scan_error(user_id, project_id, message)
+        except Exception:
+            logging.getLogger(__name__).exception("Could not persist file scan status")
 
     async def list_changes(self, project_id, cursor=None, limit=None):
         """返回项目变更页和最近一次扫描错误。"""
@@ -464,7 +475,7 @@ class ProjectFileManager:
             async for event in next_handler(**input_kwargs):
                 yield event
             return
-        await self.observe_safe(scope.user_id, scope.project_id)
+        # 工具可能被原生层卸载，基线与写入须在同一次排队的文件锁内完成。
         response = None
         try:
             async with self.track_changes(

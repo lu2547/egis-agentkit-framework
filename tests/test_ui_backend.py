@@ -105,6 +105,10 @@ async def test_workspace_http_routes_and_project_upload_persist(storage, tmp_pat
             )
         ).json()["items"] == []
         files.write("alice", project_id, "report.md", b"finished report")
+        published = await client.post(
+            f"/manager/projects/{project_id}/deliver", json={"path": "report.md"}
+        )
+        assert published.status_code == 201
         delivered = await client.get(
             f"/manager/projects/{project_id}/files", params={"area": "artifacts"}
         )
@@ -114,7 +118,7 @@ async def test_workspace_http_routes_and_project_upload_persist(storage, tmp_pat
                 f"/manager/projects/{isolated_id}/files", params={"area": "artifacts"}
             )
         ).json()["items"] == []
-        files.write("alice", project_id, "nested/summary.md", b"nested delivery")
+        files.write("alice", project_id, "nested/summary.md", b"nested delivery", area="artifacts")
         nested = await client.get(
             f"/manager/projects/{project_id}/files",
             params={"area": "artifacts", "recursive": True},

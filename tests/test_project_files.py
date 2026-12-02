@@ -131,18 +131,17 @@ def test_project_removal_retains_other_projects_and_does_not_follow_links(tmp_pa
     assert not files.project_root("alice", "first").exists()
     assert files.read("alice", "second", "work", "keep.txt")[0] == b"keep"
     assert (outside / "secret").read_bytes() == b"secret"
-    files.discover_deliveries("alice", "first")
     assert files.list("alice", "first", "uploads") == []
     assert not files.project_root("alice", "first").exists()
 
 
-def test_delivery_discovery_excludes_project_inputs_but_keeps_work_outputs(tmp_path):
+def test_deliver_copies_only_the_chosen_work_file(tmp_path):
     files = ProjectFileStorage(tmp_path)
     files.write("alice", "project", "input.md", b"input", area="uploads")
     files.write("alice", "project", "copy.md", b"input")
     files.write("alice", "project", "report.md", b"report")
     files.write("alice", "project", "script.py", b"print('hello')")
-    files.discover_deliveries("alice", "project")
+    files.deliver("alice", "project", "report.md")
     assert [item["path"] for item in files.list("alice", "project", "artifacts")] == [
         "report.md"
     ]
@@ -239,15 +238,15 @@ async def test_late_observation_skips_deleted_and_deleting_projects(
             )
         )
     service.files.write("alice", "deleting", "keep.txt", b"existing")
-    await service.observe_safe("alice", "deleted", discover=True)
-    await service.observe_safe("alice", "deleting", discover=True)
+    await service.observe_safe("alice", "deleted")
+    await service.observe_safe("alice", "deleting")
 
     def fail(*args, **kwargs):
         raise Conflict("interrupted scan")
 
     monkeypatch.setattr(service, "observe", fail)
-    await service.observe_safe("alice", "deleted", discover=True)
-    await service.observe_safe("alice", "deleting", discover=True)
+    await service.observe_safe("alice", "deleted")
+    await service.observe_safe("alice", "deleting")
     assert not service.files.project_root("alice", "deleted").exists()
     assert service.files.read("alice", "deleting", "work", "keep.txt")[0] == b"existing"
     async with storage.engine.connect() as conn:
@@ -256,3 +255,30 @@ async def test_late_observation_skips_deleted_and_deleting_projects(
             t.file_changes,
         ):
             assert not (await conn.execute(select(table))).all()
+
+
+def test_scan_ignores_non_utf8_work_entry_and_keeps_valid_deliveries(
+    tmp_path, monkeypatch
+):
+    from egis_agentkit.storage._directory import PosixDirectory
+
+    files = ProjectFileStorage(tmp_path)
+    files.write("alice", "project", "scratch/notes.txt", b"scratch")
+    files.write("alice", "project", "修订.pptx", b"result", area="artifacts")
+
+    # Simulate the names returned by POSIX readdir on a NAS containing a raw
+    # non-UTF-8 directory name. APFS refuses to create that name on disk.
+    invalid = b"scratch-\xff".decode("utf-8", "surrogateescape")
+    list_directory, stat_entry = PosixDirectory.list, PosixDirectory.stat
+
+    def nas_names(directory):
+        return [
+            invalid if name == "scratch" else name for name in list_directory(directory)
+        ]
+
+    def nas_stat(directory, name=None):
+        return stat_entry(directory, "scratch" if name == invalid else name)
+
+    monkeypatch.setattr(PosixDirectory, "list", nas_names)
+    monkeypatch.setattr(PosixDirectory, "stat", nas_stat)
+    assert set(files.scan("alice", "project")) == {("artifacts", "修订.pptx")}

@@ -105,9 +105,47 @@ async def test_project_files_and_durable_changes(storage, tmp_path):
     assert ("artifacts", "result.txt", "created") in [
         (r["area"], r["path"], r["change_type"]) for r in changes["items"]
     ]
-    svc.files.write(alice.user_id, pid, "automatic.md", b"discover me")
+    svc.files.write(alice.user_id, pid, "outline.md", b"draft")
     artifacts = await svc.workspace.list_project_files(alice, pid, "artifacts")
-    assert {r["path"] for r in artifacts["items"]} == {"result.txt", "automatic.md"}
+    assert {r["path"] for r in artifacts["items"]} == {"result.txt"}
+
+
+@pytest.mark.asyncio
+async def test_ppt_edit_intermediates_stay_in_work_across_tool_calls_and_refresh(
+    storage, tmp_path
+):
+    _, _, alice, _ = await identities(storage)
+    svc = make_workspace(storage, tmp_path)
+    pid = (await svc.projects.create(alice, "PPT"))["id"]
+    files = svc.files
+
+    async with svc.changes.track_changes("alice", pid, "session", "reply"):
+        files.write("alice", pid, "deck.pptx", b"original slide")
+        files.write("alice", pid, "selection/page.png", b"selected region")
+    async with svc.changes.track_changes("alice", pid, "session", "reply"):
+        files.write("alice", pid, "deck.pptx", b"edited slide", overwrite=True)
+        files.write("alice", pid, "history/original.pptx", b"original slide")
+        files.write("alice", pid, "preview.pdf", b"review proof")
+        files.write("alice", pid, "deck.pptx", b"edited slide", area="artifacts")
+
+    tracked = files.list("alice", pid, "artifacts", recursive=True)
+    assert [item["path"] for item in tracked] == ["deck.pptx"]
+    files.write("alice", pid, "new-draft.pptx", b"next round")
+    refreshed = await svc.workspace.list_project_files(
+        alice, pid, "artifacts", recursive=True
+    )
+    assert [r["path"] for r in refreshed["items"]] == ["deck.pptx"]
+    assert files.read("alice", pid, "artifacts", "deck.pptx")[0] == b"edited slide"
+    original, _ = files.read("alice", pid, "work", "history/original.pptx")
+    assert original == b"original slide"
+    selected, _ = files.read("alice", pid, "work", "selection/page.png")
+    assert selected == b"selected region"
+
+    await svc.workspace.delete_project_file(alice, pid, "artifacts", "deck.pptx")
+    refreshed = await svc.workspace.list_project_files(
+        alice, pid, "artifacts", recursive=True
+    )
+    assert refreshed["items"] == []
 
 
 @pytest.mark.asyncio

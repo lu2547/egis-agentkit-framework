@@ -43,6 +43,7 @@ _OPERATIONS = {
         "deliver",
         "scan",
         "context_inputs",
+        "artifact_metadata",
         "discover_deliveries",
         "remove",
         "remove_project",
@@ -70,7 +71,10 @@ def _request_limit(snapshot, scope, operation):
         binary = HISTORY_CHUNK_BYTES
     elif scope == "project" and operation in {"write", "update_file"}:
         binary = project.upload.max_bytes
-    elif (scope, operation) == ("project", "discover_deliveries"):
+    elif scope == "project" and operation in {
+        "discover_deliveries",
+        "artifact_metadata",
+    }:
         entries = max(project.scan.max_entries, project.delivery.max_entries)
         extra = 2 * entries * (6 * project.scan.max_path_bytes + 32)
     elif (scope, operation) == ("skill_upload", "write"):
@@ -92,10 +96,24 @@ def _validate_arguments(snapshot, scope, operation, arguments):
         raise InvalidRequest("无效的文件操作参数")
     if "content" in arguments and not isinstance(arguments["content"], bytes):
         raise InvalidRequest("文件内容必须为字节数据")
-    for name in arguments.keys() & {"recursive", "return_metadata", "overwrite"}:
+    for name in arguments.keys() & {
+        "recursive",
+        "return_metadata",
+        "overwrite",
+        "artifacts_only",
+    }:
         value = arguments[name]
         if type(value) is not bool and (name != "overwrite" or value is not None):
             raise InvalidRequest("无效的文件操作选项")
+
+    if (scope, operation) == ("project", "artifact_metadata"):
+        paths = arguments.get("paths")
+        if (
+            not isinstance(paths, list)
+            or len(paths) > snapshot.project.scan.max_entries
+            or any(not isinstance(path, str) for path in paths)
+        ):
+            raise InvalidRequest("无效的交付路径列表")
 
     if scope == "workspace" and operation in {"read_user_texts", "write_user_texts"}:
         limit = _bounded_limit(

@@ -42,26 +42,6 @@ class ProjectFileRecordStorage:
                 await lock_project_files(conn, project_id)
             yield ProjectFileRecordStorage(PostgresTransaction(conn))
 
-    async def deleted_artifacts(self, project_id):
-        """取得每个已删除产物最近的变更时间。"""
-        async with self.engine.connect() as conn:
-            rows = (
-                await conn.execute(
-                    select(
-                        t.file_changes.c.path, func.max(t.file_changes.c.observed_at)
-                    )
-                    .where(
-                        t.file_changes.c.project_id == project_id,
-                        t.file_changes.c.area == "artifacts",
-                        t.file_changes.c.change_type == "deleted",
-                    )
-                    .group_by(t.file_changes.c.path)
-                )
-            ).all()
-        return {
-            path: int(observed.timestamp() * 1_000_000_000) for path, observed in rows
-        }
-
     async def collect_reply_artifacts(
         self, project_id: str, session_id: str, reply_id: str
     ):
@@ -158,15 +138,6 @@ class ProjectFileRecordStorage:
             t.projects.c.owner_id == user_id,
             t.projects.c.status_type == "active",
         )
-
-    async def baseline_exists(self, user_id, project_id):
-        """区分未建立基线、已有基线和不可再扫描的项目。"""
-        async with self.engine.connect() as conn:
-            return await conn.scalar(
-                select(t.projects.c.scan_has_baseline).where(
-                    *self._active_project(user_id, project_id)
-                )
-            )
 
     async def fingerprints(self, project_id):
         """读取当前项目的文件指纹。"""

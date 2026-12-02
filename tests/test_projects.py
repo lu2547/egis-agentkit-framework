@@ -220,7 +220,7 @@ async def test_project_delete_removes_chats_bus_history_and_files_only_in_projec
                 )
             ).all()
     # A scan already authorized before deletion must not recreate removed state.
-    await changes.observe_safe("alice", doomed["id"], discover=True)
+    await changes.observe_safe("alice", doomed["id"])
     assert await changes.list_changes(doomed["id"]) == {
         "items": [],
         "next_cursor": None,
