@@ -11,6 +11,7 @@ Data ID 为 `agentkit.yaml`，namespace 和 Group 沿用当前环境。集群部
 | 互联网搜索 | `InternetSearch` 可勾选，但当前只返回“待实现”，未接入真实搜索服务，无新增搜索地址配置 |
 | 会话事件回放 | 参照[完整示例](../../../examples/nacos/agentkit.yaml)填写 `agentkit.client.redis` 的 `host`、`port`、`db` 及可选的 `passwordEnv`。各 API/Worker 使用同一逻辑库和 `retentionSeconds` |
 | 原始消息历史 | 沿用 `workspace.runtime.root` 指定的 NAS 根目录。使用 `workspace.files.win: true` 时先更新 Linux 文件服务，再启动 API/Worker |
+| 服务端工具循环熔断 | 先部署含熔断中间件的 API/Worker，缺省即生效。将示例中的 `agentkit.agent.toolLoop` 合并到当前配置并递增 revision。新执行读取最新阈值。默认同调用无进展 10 次、交替调用无进展 20 次、终态错误 3 次后阻断下一次调用。任务轮询须同时满足 20 次和至少 60 秒的无进展观测 |
 | 原生队列 | 沿用 `agentkit.session.steering.maxBatchSize/maxMessageBytes/maxTextLength`。如果环境尚未完成 1.0.2 配置升级，先按该版说明删除 `wakeupRetrySeconds` |
 | 沙箱依赖 | API/网关统一使用官方原版 AgentScope 2.0.12。需要重建镜像时，只修改本环境 `workspace.runtime.sandbox.image` 和实际内部制品来源 |
 

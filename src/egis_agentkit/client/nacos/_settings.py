@@ -149,7 +149,34 @@ class CatalogPaginationConfig(PaginationConfig):
     max_cursor_length: PositiveInt = 2048
 
 
+class ToolLoopConfig(ConfigModel):
+    history_size: PositiveInt = 30
+    warning_limit: PositiveInt = 10
+    repeat_limit: PositiveInt = 10
+    alternation_limit: Annotated[int, Field(strict=True, ge=4)] = 20
+    poll_limit: PositiveInt = 20
+    poll_stall_seconds: Seconds = 60
+    terminal_error_limit: PositiveInt = 3
+    # 工具名映射到被查询任务的参数名。
+    poll_tools: dict[NonEmptyString, NonEmptyString] = Field(
+        default_factory=lambda: {"TaskGet": "task_id"}
+    )
+
+    @model_validator(mode="after")
+    def check_history_size(self):
+        if self.history_size < max(
+            self.warning_limit,
+            self.repeat_limit,
+            self.alternation_limit,
+            self.poll_limit,
+            self.terminal_error_limit,
+        ):
+            raise ValueError("historySize must cover every tool loop threshold")
+        return self
+
+
 class AgentConfig(ConfigModel):
+    tool_loop: ToolLoopConfig = Field(default_factory=ToolLoopConfig)
     catalog: CatalogPaginationConfig = Field(default_factory=CatalogPaginationConfig)
     personal: PersonalConfig = Field(default_factory=PersonalConfig)
     remote: RemoteConfig = Field(default_factory=RemoteConfig)

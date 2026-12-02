@@ -14,6 +14,7 @@ from agentscope.middleware import MiddlewareBase, TracingMiddleware
 from agentscope.workspace import WorkspaceBase
 
 from egis_agentkit.client._tracing import trace_phase
+from egis_agentkit.client.nacos._settings import ToolLoopConfig
 from egis_agentkit.core.session._context import get_session_execution_context
 from egis_agentkit.errors import AgentKitError
 from egis_agentkit.middleware import (
@@ -24,6 +25,7 @@ from egis_agentkit.middleware import (
 from egis_agentkit.middleware.agent._remote_agent_middleware_impl import (
     RemoteAgentMiddlewareImpl,
 )
+from egis_agentkit.middleware.agent._tool_loop import ToolLoopMiddleware
 from egis_agentkit.middleware.session._session_callback_middleware_impl import (
     SessionCallbackMiddleware,
 )
@@ -161,8 +163,15 @@ async def build_middlewares(
                 runtime=remote_agents,
             )
         )
-    elif memory is not None:
-        result.append(await memory.for_project(user, scope.project_id))
+    else:
+        settings = (
+            scope.configuration.agent.tool_loop
+            if scope.configuration
+            else ToolLoopConfig()
+        )
+        result.insert(1, ToolLoopMiddleware(settings))
+        if memory is not None:
+            result.append(await memory.for_project(user, scope.project_id))
     logger.info(
         "session.prepared",
         extra={

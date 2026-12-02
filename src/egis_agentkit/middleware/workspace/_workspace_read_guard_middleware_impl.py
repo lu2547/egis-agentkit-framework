@@ -89,6 +89,7 @@ class ReadToolGuardMiddleware(ToolMiddlewareBase):
     @classmethod
     def _error(cls, message=None):
         return ToolChunk(
+            metadata={"terminal_error_code": "unsupported_binary"},
             content=[TextBlock(text=message or cls.MESSAGE)],
             state=ToolResultState.ERROR,
         )

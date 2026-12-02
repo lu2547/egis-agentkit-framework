@@ -3,6 +3,16 @@
 agentkit:
   revision: 1
   agent:
+    toolLoop:  # 每次执行工具前检查本轮回复的调用记录，命中熔断条件立即停止本轮回复
+      historySize: 30  # 保留最近 30 条工具调用记录供所有规则共用，新一轮回复重新记录
+      warningLimit: 10  # 普通重复、交替或无进展轮询达到 10 次，下一次仅记服务端告警并放行；已满足熔断条件则直接拦截
+      repeatLimit: 10  # 同工具、同参数连续完成 10 次，结果相同且可确认无进展，拦住第 11 次；中间换了调用就重新计数
+      alternationLimit: 20  # A、B 严格交替共 20 次（各 10 次），各自结果稳定且可确认无进展，拦住第 21 次
+      pollLimit: 20  # 同一任务至少 20 次轮询进度未变，且满足下方时长，才拦住下一次轮询
+      pollStallSeconds: 60  # 从首次到最近一次相同进度观测至少 60 秒；仅有 running 状态时只告警
+      terminalErrorLimit: 3  # 同工具、同参数连续返回同一已识别终态错误 3 次，拦住下一次相同调用
+      pollTools:  # 按任务识别轮询的工具，以及各工具用于标识任务的参数名
+        TaskGet: task_id  # 用 TaskGet 的 task_id 区分不同任务
     catalog:
       defaultPageSize: 10
       maxPageSize: 100
