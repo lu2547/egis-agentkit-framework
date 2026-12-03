@@ -18,14 +18,21 @@ from contextlib import (
 
 from agentscope.app.message_bus import MessageBusKeys
 from agentscope.event import EventType, ReplyFinishedReason
+from agentscope.types import ErrorType
 
 from egis_agentkit.client._logging import log_session
-from egis_agentkit.client._tracing import mark_runtime_error, trace_phase
+from egis_agentkit.client._tracing import (
+    mark_runtime_error,
+    mark_runtime_interrupted,
+    trace_phase,
+)
 from egis_agentkit.core.message_bus import EgisMessageBus
 from egis_agentkit.core.session._context import (
     session_execution_context,
     session_setup_error,
     stream_subscription_ready,
+    workspace_probe_error_info,
+    workspace_probe_failure,
 )
 from egis_agentkit.errors import AgentKitError
 from egis_agentkit.service.session._authorization import ChatAuthorizationStore
@@ -153,6 +160,15 @@ class SessionMessageBus(EgisMessageBus):
     async def log_append(self, key, payload, *, ttl_secs=None, max_len=None):
         prefix = MessageBusKeys.session_events("")
         if (
+            key.startswith(prefix)
+            and payload.get("type") == EventType.REPLY_END
+            and payload.get("finished_reason") == ReplyFinishedReason.ERROR
+        ):
+            info = workspace_probe_error_info(key[len(prefix) :])
+            if info:
+                # Native fan-out copies this payload after appending it to replay.
+                payload["error"] = info.model_dump(mode="json")
+        if (
             self.steering_presentation is not None
             and key.startswith(prefix)
             and payload.get("type") == EventType.HINT_BLOCK
@@ -182,9 +198,20 @@ class SessionMessageBus(EgisMessageBus):
             key.startswith(MessageBusKeys.session_events(""))
             and isinstance(payload, dict)
             and payload.get("type") == EventType.REPLY_END
-            and payload.get("finished_reason") == ReplyFinishedReason.ERROR
         ):
-            mark_runtime_error("ReplyError", session_id=payload.get("session_id"))
+            reason = payload.get("finished_reason")
+            if reason == ReplyFinishedReason.ERROR:
+                error = payload.get("error") or {}
+                category = error.get("type") if isinstance(error, dict) else None
+                mark_runtime_error(
+                    category
+                    if isinstance(category, str)
+                    and category in ErrorType._value2member_map_
+                    else "ReplyError",
+                    session_id=payload.get("session_id"),
+                )
+            elif reason == ReplyFinishedReason.INTERRUPTED:
+                mark_runtime_interrupted(payload.get("session_id"))
         result = await super().publish(key, payload)
         prefix = MessageBusKeys.session_events("")
         if (
@@ -259,6 +286,9 @@ class SessionMessageBus(EgisMessageBus):
         with observation, log_session(session_id):
             # 1. 独立计时等待锁；取得锁后才加载会话，保留原生并发边界。
             async with AsyncExitStack() as lifetime:
+                if key.startswith(prefix):
+                    probe_token = workspace_probe_failure.set(None)
+                    lifetime.callback(workspace_probe_failure.reset, probe_token)
                 with trace_phase("session.lock.wait"):
                     await lifetime.enter_async_context(
                         super().acquire_lock(key, ttl_secs=ttl_secs)

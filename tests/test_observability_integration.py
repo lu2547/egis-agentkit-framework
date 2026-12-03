@@ -8,7 +8,6 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from agentscope.event import ReplyEndEvent
-from agentscope.middleware import TracingMiddleware
 from test_runtime_middleware_components import scope_at
 
 from egis_agentkit.bootstrap._init import AgentKit
@@ -16,6 +15,7 @@ from egis_agentkit.bootstrap._middlewares import build_middlewares
 from egis_agentkit.client._logging import LoggingClient
 from egis_agentkit.client.nacos._settings import LoggingConfig
 from egis_agentkit.core.session._context import session_execution_context
+from egis_agentkit.middleware.agent._tracing import TracingMiddleware
 from egis_agentkit.service.session._session import SessionService
 
 

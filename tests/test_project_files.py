@@ -282,3 +282,36 @@ def test_scan_ignores_non_utf8_work_entry_and_keeps_valid_deliveries(
     monkeypatch.setattr(PosixDirectory, "list", nas_names)
     monkeypatch.setattr(PosixDirectory, "stat", nas_stat)
     assert set(files.scan("alice", "project")) == {("artifacts", "修订.pptx")}
+
+
+def test_non_utf8_entries_are_omitted_from_lists_and_prompt(tmp_path, monkeypatch):
+    from agentscope.message import SystemMsg
+    from starlette.responses import JSONResponse
+
+    from egis_agentkit.core.project._project import Project
+    from egis_agentkit.storage._directory import PosixDirectory
+
+    files = ProjectFileStorage(tmp_path)
+    files.write("u", "p", "ok/报告.txt", b"x", area="uploads")
+    raw = b"broken-\xff".decode("utf-8", "surrogateescape")
+    files.write("u", "p", "raw-file", b"x", area="uploads")
+    files.write("u", "p", "raw-dir/nested.txt", b"x", area="uploads")
+    aliases = {"raw-file": raw, "raw-dir": raw + "-dir"}
+    names, stat_entry = PosixDirectory.list, PosixDirectory.stat
+    monkeypatch.setattr(
+        PosixDirectory, "list", lambda d: [aliases.get(n, n) for n in names(d)]
+    )
+    originals = {alias: name for name, alias in aliases.items()}
+    monkeypatch.setattr(
+        PosixDirectory, "stat", lambda d, n=None: stat_entry(d, originals.get(n, n))
+    )
+    for recursive, visible in ((False, "ok"), (True, "ok/报告.txt")):
+        items = files.list("u", "p", "uploads", recursive=recursive)
+        assert [item["path"] for item in items] == [visible]
+        JSONResponse(items)
+    paths = files.context_inputs("u", "p")
+    assert paths == [str(files.project_root("u", "p") / "ok/报告.txt")]
+    prompt = Project.build_context(tmp_path, tmp_path, paths, "")
+    SystemMsg(name="system", content=prompt).model_dump_json()
+    with pytest.raises(Forbidden):
+        files.list("u", "p", "uploads", raw)

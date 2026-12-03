@@ -3,10 +3,12 @@
 agentkit:
   revision: 1
   agent:
+    imageReviewBatchSize: 5  # 每次推理最多新展示的 Read 图片张数，实际受模型图片上限约束；超额页留待后续批次
     toolLoop:  # 每次执行工具前检查本轮回复的调用记录，命中熔断条件立即停止本轮回复
       historySize: 30  # 保留最近 30 条工具调用记录供所有规则共用，新一轮回复重新记录
       warningLimit: 10  # 普通重复、交替或无进展轮询达到 10 次，下一次仅记服务端告警并放行；已满足熔断条件则直接拦截
       repeatLimit: 10  # 同工具、同参数连续完成 10 次，结果相同且可确认无进展，拦住第 11 次；中间换了调用就重新计数
+      # 逐页审阅也复用 repeatLimit。连续重读已展示的原图且没有新页或新结论时，达到此次数后拦截再次读旧页。
       alternationLimit: 20  # A、B 严格交替共 20 次（各 10 次），各自结果稳定且可确认无进展，拦住第 21 次
       pollLimit: 20  # 同一任务至少 20 次轮询进度未变，且满足下方时长，才拦住下一次轮询
       pollStallSeconds: 60  # 从首次到最近一次相同进度观测至少 60 秒；仅有 running 状态时只告警
@@ -289,6 +291,12 @@ agentkit:
         entrypoint: [tail, '-f', /dev/null]
         extraPip: [docstring-parser, jinja2, aiofiles, python-frontmatter, tree-sitter, tree-sitter-bash, pypdf]
   model:
+    gateway:
+      maxConcurrentCalls: 4  # 每个 API 进程、每个网关 origin，同一额度覆盖不同用户。
+      maxRetries: 1          # 仅在模型尚未输出内容时重试。
+      repeatSentenceLimit: 16  # 正文连续出现同一句话 16 次时停止生成；代码块和 Markdown 列表可正常重复。
+      maxRetryAfterSeconds: 30 # 同一次模型调用最长可等待的网关冷却时间（秒）。
+      rateLimitCodes: []     # 可按部署网关合同填业务码（字符串）；HTTP 429 自动识别。
     catalog:
       models:
       - key: company

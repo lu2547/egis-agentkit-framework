@@ -171,6 +171,7 @@ async def test_prompt_names_read_formats_without_upload_archive_instruction(tmp_
         ),
         tmp_path,
     ).on_system_prompt(None, "system")
+    assert "按页记录页号和结论" in prompt
     assert "uploads 归档路径" not in prompt
     assert "直接用原生 Read" not in prompt
     assert "Word、PPT、Excel" in prompt and "二进制" in prompt

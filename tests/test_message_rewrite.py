@@ -1,5 +1,6 @@
 """编辑重发只回退会话；物理产物及其记录保持原样。"""
 
+import asyncio
 import time
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -13,7 +14,7 @@ from redis_helpers import redis_bus as redis_bus
 from redis_helpers import redis_buses as redis_buses
 from redis_helpers import redis_config as redis_config
 from test_message_actions import history
-from test_session_steering import chat_api  # noqa: F401
+from test_session_steering import chat_api as chat_api
 
 from egis_agentkit.errors import Conflict, Forbidden, InvalidRequest, NotFound
 
@@ -525,3 +526,35 @@ async def test_cluster_rewrite_cleans_only_committed_runtime_and_retains_credent
     finally:
         await bus.purge_sessions([sid])
         await bus.registry_drop(ChatAuthorizationStore.namespace(sid))
+
+
+async def test_recovery_appends_once_without_rewriting_a_turn_with_tool_calls(
+    chat_api, storage
+):
+    from agentscope.message import AssistantMsg
+    from agentscope.types import ErrorInfo
+
+    client, bus, task, _, _ = chat_api
+    sid = task["session_id"]
+    original = UserMsg("alice", "操作")
+    failed = AssistantMsg(
+        "agent",
+        [ToolCallBlock(id="call", name="Write", input="{}")],
+        finished_reason="error",
+    )
+    failed.error = ErrorInfo(type="connection", message="offline")
+    for message in (original, failed):
+        await storage.upsert_message("alice", sid, message)
+    request = {
+        "session_id": sid,
+        "agent_id": task["agent_id"],
+        "retry_reply_id": failed.id,
+        "input": UserMsg("alice", "根据已有记录继续处理。").model_dump(mode="json"),
+    }
+    responses = await asyncio.gather(
+        *(client.post("/chat/", json=request) for _ in range(2))
+    )
+    assert sorted(response.status_code for response in responses) == [200, 409]
+    saved, _ = await storage.list_messages("alice", sid)
+    assert [msg.id for msg in saved] == [original.id, failed.id]
+    assert len(await list_chat_inputs(bus, sid)) == 1

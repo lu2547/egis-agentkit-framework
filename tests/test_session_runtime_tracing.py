@@ -132,7 +132,8 @@ async def test_cancelled_runtime_releases_lock_and_trace_context(monkeypatch):
     spans = exporter.get_finished_spans()
     assert "outside" not in {s.name for s in spans}
     root = next(s for s in spans if s.name == "session.operation")
-    assert root.attributes["error.type"] == "CancelledError"
+    assert root.attributes["egis.outcome"] == "interrupted"
+    assert root.status.status_code.name != "ERROR"
 
 
 @pytest.mark.asyncio
@@ -224,3 +225,54 @@ async def test_other_session_failure_event_does_not_mark_current_runtime(monkeyp
         await bus.__aexit__(None, None, None)
         await tracing.aclose()
     assert exporter.get_finished_spans()[0].status.status_code.name == "OK"
+
+
+async def test_workspace_failure_is_identical_in_replay_and_saved_message():
+    from unittest.mock import AsyncMock
+
+    from agentscope.message import AssistantMsg
+    from agentscope.types import ErrorInfo
+
+    from egis_agentkit.core.session._context import workspace_probe_failure
+    from egis_agentkit.errors import WorkspaceProbeError
+    from egis_agentkit.storage._postgres import AgentKitStorage
+
+    probe = WorkspaceProbeError("network", "unavailable", retryable=True)
+    token = workspace_probe_failure.set(("s", probe))
+    bus = SessionMessageBus()
+    async with bus:
+        try:
+            payload = ReplyEndEvent(
+                session_id="s",
+                reply_id="r",
+                finished_reason="error",
+                error=ErrorInfo(type="unknown", message="upstream detail"),
+            ).model_dump(mode="json")
+            await publish_session_event(bus, "s", payload)
+            items = await bus.log_read(MessageBusKeys.session_events("s"))
+            assert items[-1][1]["error"]["message"] == str(probe)
+            saved = AsyncMock()
+            msg = AssistantMsg("assistant", [], finished_reason="error")
+            msg.error = ErrorInfo(type="unknown", message="upstream detail")
+            await AgentKitStorage.upsert_message(
+                SimpleNamespace(message_history=lambda: saved), "u", "s", msg
+            )
+            assert saved.upsert.await_args.args[-1].error.message == str(probe)
+        finally:
+            workspace_probe_failure.reset(token)
+
+
+async def test_published_interruption_has_a_non_error_root(monkeypatch):
+    exporter = memory_export(monkeypatch)
+    tracing = TracingClient(TracingConfig(enabled=True))
+    tracing.start()
+    async with SessionMessageBus(tracing=tracing) as bus:
+        with tracing.span("chat.run", root=True, attributes={"session.id": "s"}):
+            event = ReplyEndEvent(
+                session_id="s", reply_id="r", finished_reason="interrupted"
+            )
+            await publish_session_event(bus, "s", event.model_dump(mode="json"))
+    await tracing.aclose()
+    (root,) = exporter.get_finished_spans()
+    assert root.attributes.get("egis.outcome") == "interrupted"
+    assert root.status.status_code.name == "UNSET"

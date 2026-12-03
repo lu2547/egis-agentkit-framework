@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 
 from agentscope.app.storage import AgentRecord, SessionRecord
+from agentscope.types import ErrorInfo, ErrorType
 from pydantic import SecretStr
 
 from egis_agentkit.client.nacos._settings import (
@@ -21,7 +22,7 @@ from egis_agentkit.client.nacos._settings import (
 )
 from egis_agentkit.core.agent._definition_base import AgentDefinitionBase
 from egis_agentkit.core.agent._personal_definition import PersonalDefinition
-from egis_agentkit.errors import AgentKitError, Forbidden
+from egis_agentkit.errors import AgentKitError, Forbidden, WorkspaceProbeError
 
 
 @dataclass(frozen=True)
@@ -84,6 +85,22 @@ def get_verified_chat_token(
 session_setup_error: ContextVar[AgentKitError | None] = ContextVar(
     "egis_execution_setup_error", default=None
 )
+
+workspace_probe_failure: ContextVar[tuple[str, WorkspaceProbeError] | None] = (
+    ContextVar("egis_workspace_probe_failure", default=None)
+)
+
+
+def workspace_probe_error_info(session_id: str) -> ErrorInfo | None:
+    failure = workspace_probe_failure.get()
+    if failure is None or failure[0] != session_id:
+        return None
+    error = failure[1]
+    return ErrorInfo(
+        type=ErrorType.CONNECTION if error.stage == "network" else ErrorType.SETUP,
+        message=str(error),
+    )
+
 
 stream_subscription_ready: ContextVar[object | None] = ContextVar(
     "egis_stream_subscription_ready", default=None

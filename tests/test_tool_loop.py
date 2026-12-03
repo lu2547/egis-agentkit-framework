@@ -312,3 +312,74 @@ async def test_concurrent_results_keep_dispatch_order_and_block_next_batch():
     assert finished == ["b", "a", "b", "a"]
     assert events[-1].finished_reason == "error"
     assert not agent.state.get_unfinished_tool_calls(agent.name)
+
+
+@pytest.mark.parametrize(
+    ("command", "should_stop"),
+    [
+        ("ls -l 2>/dev/null", True),
+        ("ls -l 2> errors.txt", False),
+        ("printf x >> counter.txt 2>/dev/null", False),
+    ],
+)
+async def test_repeated_bash_probe_keeps_native_permission_semantics(
+    tmp_path, command, should_stop
+):
+    from agentscope.permission import PermissionMode
+    from agentscope.tool import Bash, LocalBackend
+
+    from egis_agentkit.middleware.agent._tool_loop import ToolLoopMiddleware
+
+    args = {"command": command}
+    bash = Bash(cwd=tmp_path, backend=LocalBackend())
+    assert not await bash.check_read_only(args)
+    agent = Agent(
+        name="bash-probe",
+        system_prompt="test",
+        model=ScriptedModel([json.dumps(args)] * 11, tool_name="Bash"),
+        toolkit=Toolkit(tools=[bash]),
+        middlewares=[ToolLoopMiddleware(AgentConfig().tool_loop)],
+    )
+    agent.state.permission_context.mode = PermissionMode.BYPASS
+    results = [
+        event for event in await run(agent) if isinstance(event, ToolResultEndEvent)
+    ]
+    assert len(results) == 11
+    assert results[-1].metadata.get("tool_loop", {}).get("detector") == (
+        "repeat_no_progress" if should_stop else None
+    )
+    assert not await bash.check_read_only(args)
+
+
+async def test_rotation_through_unchanged_read_images_breaks_before_next_known_page(
+    tmp_path,
+):
+    from agentscope.permission import PermissionMode
+    from agentscope.tool import LocalBackend, Read
+
+    from egis_agentkit.middleware.agent._tool_loop import ToolLoopMiddleware
+
+    args = []
+    for name in ("slide1.png", "slide2.png", "slide3.png", "slide4.png"):
+        path = tmp_path / name
+        path.write_bytes(name.encode())
+        args.append(json.dumps({"file_path": str(path)}))
+    # A new page at the threshold is useful progress and starts a fresh streak.
+    calls = [args[i] for i in (0, 1, 2, 0, 1, 2, 0, 3, 1, 2, 0, 3, 1, 2)]
+    from egis_agentkit.core.agent._runtime import AgentKitAgent
+
+    agent = AgentKitAgent(
+        name="page-reader",
+        system_prompt="test",
+        model=ScriptedModel(calls, tool_name="Read"),
+        toolkit=Toolkit(tools=[Read(backend=LocalBackend())]),
+        middlewares=[
+            ToolLoopMiddleware(
+                AgentConfig.model_validate({"toolLoop": {"repeatLimit": 4}}).tool_loop
+            )
+        ],
+    )
+    agent.state.permission_context.mode = PermissionMode.BYPASS
+    results = [e for e in await run(agent) if isinstance(e, ToolResultEndEvent)]
+    assert [r.state for r in results] == ["success"] * 12 + ["interrupted"]
+    assert results[-1].metadata["tool_loop"]["detector"] == "image_review_no_progress"

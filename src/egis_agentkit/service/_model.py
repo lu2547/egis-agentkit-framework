@@ -10,6 +10,7 @@ from agentscope.app.access import DenyAllResourceAccessPolicy
 from agentscope.app.storage import ChatModelConfig
 from agentscope.credential import CredentialFactory
 
+from egis_agentkit.client._model_gateway import guard_chat_model
 from egis_agentkit.client.nacos._settings import AgentKitConfig, ModelSpec
 from egis_agentkit.errors import Forbidden, NotFound
 
@@ -94,6 +95,11 @@ class ModelService:
 
     async def build_chat_model(self, user, model_key=None, *, snapshot=None):
         """装配非会话任务使用的模型，复用原生凭证解析与模型工厂。"""
+        snapshot = snapshot or self.config.snapshot
         config = await self.resolve(user, model_key, snapshot=snapshot)
         access = ResourceAccessService(self.storage, DenyAllResourceAccessPolicy())
-        return await get_model(user.user_id, config, access)
+        return guard_chat_model(
+            await get_model(user.user_id, config, access),
+            snapshot.model.gateway,
+            revision=snapshot.revision,
+        )

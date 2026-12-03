@@ -326,10 +326,14 @@ class FileStorage:
         """用当前路径限额校验相对路径，按 UTF-8 字节计算路径长度。"""
         project = getattr(self.config.snapshot, "project", None) if self.config else None
         limits = project.scan if project is not None else ProjectScanConfig()
+        try:
+            size = len(path.encode("utf-8"))
+        except UnicodeEncodeError:
+            raise Forbidden("非法文件路径") from None
         if (
             "\\" in path
             or "\x00" in path
-            or len(path.encode("utf-8")) > limits.max_path_bytes
+            or size > limits.max_path_bytes
         ):
             raise Forbidden("非法文件路径")
         value = PurePosixPath(path or ".")
@@ -441,7 +445,7 @@ class FileStorage:
         try:
             with self.open_directory(root, parts) as directory:
                 result = []
-                for name in directory.list():
+                for name in directory.utf8_names():
                     if not parts and name.casefold() in ignored_root:
                         continue
                     info = directory.stat(name)

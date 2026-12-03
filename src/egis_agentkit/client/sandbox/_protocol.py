@@ -10,7 +10,7 @@ from typing import Protocol
 
 from agentscope.tool import ExecResult
 
-from egis_agentkit.errors import AgentKitError, NotFound
+from egis_agentkit.errors import NotFound, WorkspaceProbeError
 
 from ._models import SandboxInstance, SandboxMount
 
@@ -22,11 +22,11 @@ class SandboxInstanceNotFound(NotFound):
         super().__init__("沙箱实例不存在或已失效")
 
 
-class SandboxConnectionError(AgentKitError):
+class SandboxConnectionError(WorkspaceProbeError):
     """实例可能仍然存在，但执行通信暂时不可用；不能据此创建替代实例。"""
 
     def __init__(self):
-        super().__init__("沙箱执行通道暂时不可用", 503)
+        super().__init__("network", "unavailable", retryable=True)
 
 
 class SandboxClient(Protocol):

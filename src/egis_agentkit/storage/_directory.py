@@ -38,6 +38,15 @@ class PosixDirectory:
     def list(self):
         return os.listdir(self.fd)
 
+    def utf8_names(self):
+        """API paths must be representable as UTF-8. Cleanup still uses raw list()."""
+        for name in self.list():
+            try:
+                name.encode("utf-8")
+            except UnicodeEncodeError:
+                continue
+            yield name
+
     def stat(self, name=None):
         return (
             os.fstat(self.fd)

@@ -10,7 +10,7 @@ import logging
 import time
 from functools import partial
 
-from agentscope.middleware import MiddlewareBase, TracingMiddleware
+from agentscope.middleware import MiddlewareBase
 from agentscope.workspace import WorkspaceBase
 
 from egis_agentkit.client._tracing import trace_phase
@@ -26,6 +26,7 @@ from egis_agentkit.middleware.agent._remote_agent_middleware_impl import (
     RemoteAgentMiddlewareImpl,
 )
 from egis_agentkit.middleware.agent._tool_loop import ToolLoopMiddleware
+from egis_agentkit.middleware.agent._tracing import TracingMiddleware
 from egis_agentkit.middleware.session._session_callback_middleware_impl import (
     SessionCallbackMiddleware,
 )
@@ -145,7 +146,7 @@ async def build_middlewares(
         ),
         build_team_prompt_middleware(scope),
     ]
-    # 原生 TracingMiddleware 包住回复、模型和工具链；导出由 Client 生命周期管理。
+    # 观测原生回复、模型和工具事件；导出由 Client 生命周期管理。
     if tracing_enabled:
         result.insert(0, TracingMiddleware())
     if scope.definition["agent_type"] == "remote":

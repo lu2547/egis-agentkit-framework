@@ -294,7 +294,7 @@ class ProjectFileStorage(FileStorage):
             nonlocal remaining_directories
             remaining_directories -= 1
             children = []
-            for name in sorted(directory.list()):
+            for name in sorted(directory.utf8_names()):
                 normalized = name.casefold()
                 if normalized == self.PROBE_DIRECTORY or (
                     not path and normalized in self.RESERVED

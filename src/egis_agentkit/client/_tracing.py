@@ -1,7 +1,7 @@
 """为原生 AgentScope span 提供 OTLP HTTP 导出和独立关闭能力。
 
 核心能力
-- 原生 TracingMiddleware 负责创建 span，本模块只配置导出、采样和批处理。
+- 会话中间件复用 AgentScope 的 GenAI 属性，本模块配置导出、采样和批处理。
 - 复用已有 SDK provider，只关闭本客户端创建的 processor 与 exporter。
 - 导出副本携带 Phoenix 项目资源，不修改宿主 provider 或其他导出器的数据。
 - span / trace_phase 为真实运行和阶段提供安全上下文，运行根以 Link 关联触发请求。
@@ -18,6 +18,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from weakref import WeakKeyDictionary
 
+from opentelemetry import context as otel_context
 from opentelemetry import trace
 from opentelemetry.context import Context
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
@@ -39,54 +40,97 @@ _dispatchers: WeakKeyDictionary[TracerProvider, _DispatchProcessor] = (
 )
 
 
+def observe(operation, *args, fallback=None):
+    """Telemetry failures cannot cross into business code or reveal observed payloads."""
+    try:
+        return operation(*args)
+    except Exception as exc:
+        logger.warning(
+            "tracing.observation_failed",
+            extra={"context": {"error_type": type(exc).__name__}},
+        )
+        return fallback
+
+
 def annotate_runtime(*, name=None, attributes=None):
     """补充运行身份；只更新当前任务的运行根，不修改其他请求的 Trace。"""
     span = _runtime_root.get()
     if span is not None:
         if name is not None:
-            span.update_name(name)
+            observe(span.update_name, name)
         if attributes:
-            span.set_attributes(attributes)
+            observe(span.set_attributes, attributes)
 
 
 def mark_runtime_error(error_type, *, session_id=None):
-    """原生流程已捕获错误时，仍把安全错误类别记到运行根。"""
+    """Mark only the matching run, retaining its specific error over a generic signal."""
     span = _runtime_root.get()
-    if span is not None and span.is_recording():
-        if session_id is not None and span.attributes.get("session.id") != session_id:
+
+    def mark():
+        if not span.is_recording() or (
+            session_id is not None and span.attributes.get("session.id") != session_id
+        ):
+            return
+        if error_type == "ReplyError" and span.attributes.get("error.type"):
             return
         span.set_attribute("error.type", error_type)
-        span.set_status(StatusCode.ERROR)
+        span.set_status(StatusCode.ERROR, error_type)
+
+    if span is not None:
+        observe(mark)
+
+
+def mark_runtime_interrupted(session_id):
+    span = _runtime_root.get()
+    if span is not None and observe(
+        lambda: span.is_recording() and span.attributes.get("session.id") == session_id
+    ):
+        observe(span.set_attribute, "egis.outcome", "interrupted")
 
 
 @contextmanager
 def _phase_span(name, attributes=None, *, root=False, required=True):
     """创建有界阶段，异常仅记录类别，避免上游错误文本泄漏凭据。"""
-    parent = trace.get_current_span().get_span_context()
-    links = [Link(parent)] if root and parent.is_valid else []
-    with trace.get_tracer("egis_agentkit").start_as_current_span(
-        name,
-        context=Context() if root else None,
-        links=links,
-        attributes={"openinference.span.kind": "CHAIN", **(attributes or {})},
-        record_exception=False,
-        set_status_on_exception=False,
-    ) as span:
-        token = _runtime_root.set(span) if root else None
-        try:
-            yield span
-        except BaseException as exc:
-            span.set_attribute("error.type", type(exc).__name__)
-            span.set_status(StatusCode.ERROR)
-            if required:
-                mark_runtime_error(type(exc).__name__)
-            raise
-        else:
-            if span.is_recording() and span.status.status_code != StatusCode.ERROR:
-                span.set_status(StatusCode.OK)
-        finally:
-            if token is not None:
-                _runtime_root.reset(token)
+
+    def begin():
+        parent = trace.get_current_span().get_span_context()
+        return trace.get_tracer("egis_agentkit").start_span(
+            name,
+            context=Context() if root else None,
+            links=[Link(parent)] if root and parent.is_valid else [],
+            attributes={"openinference.span.kind": "CHAIN", **(attributes or {})},
+        )
+
+    span = observe(begin, fallback=trace.INVALID_SPAN)
+    current = observe(lambda: otel_context.attach(trace.set_span_in_context(span)))
+    token = _runtime_root.set(span) if root else None
+    try:
+        yield span
+    except (asyncio.CancelledError, GeneratorExit):
+        observe(span.set_attribute, "egis.outcome", "interrupted")
+        raise
+    except BaseException as exc:
+        error = type(exc).__name__
+        observe(span.set_attribute, "error.type", error)
+        observe(span.set_status, StatusCode.ERROR, error)
+        if required:
+            mark_runtime_error(error)
+        raise
+    else:
+        if observe(
+            lambda: (
+                span.is_recording()
+                and span.status.status_code != StatusCode.ERROR
+                and span.attributes.get("egis.outcome") != "interrupted"
+            )
+        ):
+            observe(span.set_status, StatusCode.OK)
+    finally:
+        if token is not None:
+            _runtime_root.reset(token)
+        if current is not None:
+            observe(otel_context.detach, current)
+        observe(span.end)
 
 
 @contextmanager
@@ -201,7 +245,7 @@ class _DispatchProcessor(SpanProcessor):
 
     def on_end(self, span: ReadableSpan) -> None:
         for processor in self._snapshot():
-            processor.on_end(span)
+            observe(processor.on_end, span)
 
     def shutdown(self) -> None:
         with self._lock:

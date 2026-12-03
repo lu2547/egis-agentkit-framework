@@ -724,3 +724,156 @@ def test_explicit_non_sdk_provider_is_preserved(client_type):
     with pytest.raises(RuntimeError, match="SDK TracerProvider"):
         client.start()
     assert trace.get_tracer_provider() is host
+
+
+async def test_deployed_trace_uses_event_outcomes_and_redacts_hint(monkeypatch):
+    from types import SimpleNamespace
+
+    from agentscope.event import HintBlockEvent, ReplyEndEvent, ToolResultEndEvent
+    from agentscope.message import AssistantMsg, HintBlock
+    from agentscope.types import ErrorInfo
+
+    from egis_agentkit.bootstrap._middlewares import (
+        TracingMiddleware as DeployedTracing,
+    )
+
+    exporter = memory_export(monkeypatch)
+    client = TracingClient(TracingConfig(enabled=True))
+    client.start()
+    agent = SimpleNamespace(
+        name="fixture",
+        toolkit=Toolkit(),
+        state=SimpleNamespace(session_id="s", reply_id="r"),
+    )
+    middleware = DeployedTracing()
+    call = ToolCallBlock(id="c", name="Write", input="{}")
+
+    async def tool(**kwargs):
+        yield ToolResultEndEvent(reply_id="r", tool_call_id="c", state="error")
+
+    async def reply(**kwargs):
+        async for event in middleware.on_acting(agent, {"tool_call": call}, tool):
+            yield event
+        yield HintBlockEvent(reply_id="r", block_id="hint", hint="private-token")
+        yield ReplyEndEvent(
+            session_id="s",
+            reply_id="r",
+            finished_reason="error",
+            error=ErrorInfo(type="connection", message="private-token"),
+        )
+        yield AssistantMsg(
+            "agent",
+            [HintBlock(id="hint", hint="private-token")],
+            finished_reason="error",
+        )
+
+    try:
+        observed = [event async for event in middleware.on_reply(agent, {}, reply)]
+    finally:
+        await client.aclose()
+    assert len(observed) == 4
+    spans = {span.name: span for span in exporter.get_finished_spans()}
+    for span in spans.values():
+        assert span.status.status_code.name == "ERROR"
+        assert span.status.description
+        assert (
+            "private-token" not in repr(dict(span.attributes)) + span.status.description
+        )
+    assert spans["invoke_agent fixture"].attributes["egis.hint.count"] == 1
+    assert spans["invoke_agent fixture"].attributes["error.type"] == "connection"
+
+
+async def test_deployed_trace_observation_failure_never_changes_handler(monkeypatch):
+    from types import SimpleNamespace
+
+    from agentscope.middleware._tracing import _trace as native
+
+    from egis_agentkit.bootstrap._middlewares import (
+        TracingMiddleware as DeployedTracing,
+    )
+
+    memory_export(monkeypatch)
+    client = TracingClient(TracingConfig(enabled=True))
+    client.start()
+    agent = SimpleNamespace(
+        name="fixture", state=SimpleNamespace(session_id="s", reply_id="r")
+    )
+    calls = []
+
+    def broken(*args):
+        raise ValueError("private observation failure")
+
+    monkeypatch.setattr(native, "_get_agent_request_attributes", broken)
+
+    async def reply(**kwargs):
+        calls.append(True)
+        yield "initial"
+        raise LookupError("actual business failure")
+
+    try:
+        stream = DeployedTracing().on_reply(agent, {}, reply)
+        assert await anext(stream) == "initial"
+        with pytest.raises(LookupError, match="actual business failure"):
+            await anext(stream)
+    finally:
+        await client.aclose()
+    assert calls == [True]
+
+
+async def test_root_distinguishes_interruption_and_safely_describes_errors(monkeypatch):
+    exporter = memory_export(monkeypatch)
+    client = TracingClient(TracingConfig(enabled=True))
+    client.start()
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            with client.span("cancelled", root=True):
+                raise asyncio.CancelledError()
+        with client.span("failed", root=True):
+            _tracing.mark_runtime_error("ReplyError")
+    finally:
+        await client.aclose()
+    cancelled, failed = exporter.get_finished_spans()
+    assert cancelled.status.status_code.name != "ERROR"
+    assert cancelled.attributes["egis.outcome"] == "interrupted"
+    assert failed.status.description == "ReplyError"
+
+
+async def test_real_agent_failed_tool_is_an_error_span_but_reply_completes(monkeypatch):
+    from agentscope.tool import ToolChunk
+
+    from egis_agentkit.bootstrap._middlewares import (
+        TracingMiddleware as DeployedTracing,
+    )
+
+    class FailingWeather(Weather):
+        async def call(self, city):
+            return ToolChunk(
+                content=[TextBlock(text="offline tool failure")],
+                state="error",
+                is_last=True,
+            )
+
+    exporter = memory_export(monkeypatch)
+    client = TracingClient(TracingConfig(enabled=True))
+    client.start()
+    try:
+        agent = Agent(
+            name="fixture",
+            system_prompt="test",
+            model=StreamModel(),
+            toolkit=Toolkit(tools=[FailingWeather()]),
+            middlewares=[DeployedTracing()],
+        )
+        with client.span("chat.run", root=True):
+            events = [
+                e async for e in agent.reply_stream(UserMsg(name="u", content="demo"))
+            ]
+    finally:
+        await client.aclose()
+    spans = {s.name: s for s in exporter.get_finished_spans()}
+    tool = spans["execute_tool Weather"]
+    assert any(getattr(e, "state", None) == "error" for e in events)
+    assert tool.status.status_code.name == "ERROR"
+    assert "offline tool failure" in tool.attributes["gen_ai.tool.call.result"]
+    assert spans["invoke_agent fixture"].status.status_code.name == "OK"
+    assert spans["chat.run"].status.status_code.name == "OK"

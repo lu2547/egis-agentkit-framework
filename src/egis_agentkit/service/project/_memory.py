@@ -12,6 +12,7 @@ from agentscope.app._service import ResourceAccessService, get_model
 from agentscope.app.access import DenyAllResourceAccessPolicy
 from agentscope.middleware import ReMeMiddleware
 
+from egis_agentkit.client._model_gateway import guard_chat_model
 from egis_agentkit.service._model import ModelService
 from egis_agentkit.storage.model import User
 from egis_agentkit.storage.project._files import ProjectFileStorage
@@ -43,8 +44,13 @@ class ProjectMemoryService:
                 path = await asyncio.to_thread(
                     self.files.memory_root, user.user_id, project_id
                 )
-                config = await self.models.resolve(user)
-                model = await get_model(user.user_id, config, self.access)
+                snapshot = self.models.config.snapshot
+                config = await self.models.resolve(user, snapshot=snapshot)
+                model = guard_chat_model(
+                    await get_model(user.user_id, config, self.access),
+                    snapshot.model.gateway,
+                    revision=snapshot.revision,
+                )
                 self._middlewares[key] = self._middleware_factory(
                     workspace_dir=str(path),
                     parameters=ReMeMiddleware.Parameters(

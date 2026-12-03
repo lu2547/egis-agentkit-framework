@@ -160,6 +160,10 @@ class EgisSandboxWorkspace(SandboxedWorkspaceBase):
         """校验当前工作区是否可执行；内部辅助实现位于 _checks，失败不交付环境。"""
         await self._checks.check_ready(full=full)
 
+    async def check_active_instance(self):
+        """Check the active handle without changing the connection of an in-flight tool."""
+        await self._checks.check_instance(allow_reconnect=False)
+
     async def disconnect_workspace(self):
         """只释放本节点句柄，不暂停实例或注销其他节点正在使用的 MCP。"""
         if self._gateway is not None:
@@ -176,7 +180,7 @@ class EgisSandboxWorkspace(SandboxedWorkspaceBase):
         """延长当前实例有效期，明确失效时由 Manager 决定是否重建。"""
         if self.client.instance_id is None:
             raise RuntimeError("工作区尚未初始化，不能续期沙箱")
-        await self.client.renew_instance(self.settings.timeout_seconds)
+        await self._checks.renew()
 
     @classmethod
     async def destroy_sandbox_instances(

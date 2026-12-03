@@ -166,3 +166,72 @@ async def test_connection_probe_checks_runtime_instead_of_only_renewing(tmp_path
     )
     with pytest.raises(AgentKitError):
         await client.check_connection()
+
+
+@pytest.mark.asyncio
+async def test_control_plane_unavailable_is_retryable_without_being_missing():
+    from opensandbox.exceptions import SandboxApiException
+
+    from egis_agentkit.client.nacos._settings import SandboxConfig
+    from egis_agentkit.client.sandbox import SandboxConnectionError
+    from egis_agentkit.client.sandbox._opensandbox import OpenSandboxClient
+
+    client = OpenSandboxClient(
+        SandboxConfig(domain="localhost:8090"), api_key="test-only"
+    )
+    client._sandbox = SimpleNamespace(
+        id="s",
+        get_info=AsyncMock(side_effect=SandboxApiException("private", status_code=503)),
+    )
+    with pytest.raises(SandboxConnectionError):
+        await client.check_connection()
+
+
+@pytest.mark.asyncio
+async def test_missing_command_endpoint_does_not_authorize_instance_replacement():
+    from opensandbox.exceptions import SandboxApiException
+
+    from egis_agentkit.client.nacos._settings import SandboxConfig
+    from egis_agentkit.client.sandbox import SandboxConnectionError
+    from egis_agentkit.client.sandbox._opensandbox import OpenSandboxClient
+
+    client = OpenSandboxClient(
+        SandboxConfig(domain="localhost:8090"), api_key="test-only"
+    )
+    client._sandbox = SimpleNamespace(
+        commands=SimpleNamespace(
+            run=AsyncMock(
+                side_effect=SandboxApiException("route missing", status_code=404)
+            )
+        )
+    )
+    with pytest.raises(SandboxConnectionError):
+        await client.exec_command(["pwd"], cwd="/")
+
+
+@pytest.mark.asyncio
+async def test_reconnect_never_follows_a_different_control_plane_instance():
+    from egis_agentkit.client.nacos._settings import SandboxConfig
+    from egis_agentkit.client.sandbox._opensandbox import OpenSandboxClient
+    from egis_agentkit.errors import WorkspaceProbeError
+
+    client = OpenSandboxClient(
+        SandboxConfig(domain="localhost:8090"), api_key="test-only"
+    )
+    client._sandbox = SimpleNamespace(
+        id="expected",
+        get_info=AsyncMock(
+            return_value=SimpleNamespace(
+                id="other",
+                status=SimpleNamespace(state="Running"),
+                metadata={},
+            )
+        ),
+        close=AsyncMock(),
+        is_healthy=AsyncMock(return_value=True),
+    )
+    client.connect_instance = AsyncMock()
+    with pytest.raises(WorkspaceProbeError) as error:
+        await client.check_connection(reconnect=True)
+    assert (error.value.reason, error.value.retryable) == ("identity_mismatch", False)
+    client.connect_instance.assert_not_awaited()

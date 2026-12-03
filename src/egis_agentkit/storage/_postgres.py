@@ -125,6 +125,12 @@ class AgentKitStorage(AsyncSQLAlchemyStorage):
         return self.history
 
     async def upsert_message(self, user_id, session_id, msg):
+        if msg.role == "assistant" and msg.finished_reason == "error":
+            from egis_agentkit.core.session._context import workspace_probe_error_info
+
+            info = workspace_probe_error_info(session_id)
+            if info:
+                msg = msg.model_copy(update={"error": info})
         await self.message_history().upsert(user_id, session_id, msg)
 
     async def get_message(self, user_id, session_id, message_id):

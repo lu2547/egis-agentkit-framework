@@ -3,22 +3,35 @@
 import hashlib
 import json
 import logging
+import re
 from itertools import takewhile
 from time import time
 
 from agentscope._utils._common import _json_loads_with_repair
 from agentscope.app._tool._team_tool_base import _TeamToolBase
 from agentscope.event import ReplyEndEvent
-from agentscope.message import Msg, TextBlock, ToolResultState
+from agentscope.message import (
+    DataBlock,
+    Msg,
+    TextBlock,
+    ToolResultBlock,
+    ToolResultState,
+)
 from agentscope.middleware import MiddlewareBase
-from agentscope.tool import Read, TaskGet, TaskList, ToolResponse, Write
+from agentscope.tool import Bash, Read, TaskGet, TaskList, ToolResponse, Write
 from agentscope.types import ErrorInfo, ErrorType, ReplyFinishedReason
 
 from egis_agentkit.client.nacos._settings import ToolLoopConfig
+from egis_agentkit.core.agent._image_review import (
+    PRESENTED_IMAGE,
+    REPEATED_READS,
+    has_new_review_note,
+)
 
 logger = logging.getLogger(__name__)
 _STATE_KEY = "egis_tool_loop"
 _RULES = {
+    "image_review_no_progress": "持续重复读取本轮已返回且内容相同的图片",
     "terminal_error": "重复返回相同的终态错误",
     "repeat_no_progress": "连续返回相同结果",
     "poll_no_progress": "持续查询同一任务且进度未变",
@@ -180,6 +193,34 @@ def _record_result(history, row, tool, args, read_only, agent, target, response)
         row["result"] = _fingerprint([response.state, blocks, metadata])
 
 
+def _repeated_image_reads(agent, reply, tool, limit):
+    if reply is None or not (count := reply.metadata.get(REPEATED_READS, 0)):
+        return 0
+    if not isinstance(tool, Read) or has_new_review_note(reply):
+        reply.metadata[REPEATED_READS] = 0
+        return 0
+    if count < limit:
+        return 0
+    # A parallel batch may start with a familiar page and finish with new work.
+    # Assess the whole proposal before stopping any member of the batch.
+    known = {
+        entry["path"]
+        for block in reply.content
+        if isinstance(block, ToolResultBlock)
+        and isinstance(entry := block.metadata.get(PRESENTED_IMAGE), dict)
+        and isinstance(entry.get("path"), str)
+    }
+    for call in agent.state.get_unfinished_tool_calls(agent.name):
+        if (
+            call.name != tool.name
+            or _json_loads_with_repair(call.input, tool.input_schema).get("file_path")
+            not in known
+        ):
+            reply.metadata[REPEATED_READS] = 0
+            return 0
+    return count
+
+
 class ToolLoopMiddleware(MiddlewareBase):
     def __init__(self, settings: ToolLoopConfig):
         self.settings = settings
@@ -199,6 +240,14 @@ class ToolLoopMiddleware(MiddlewareBase):
             and not isinstance(tool, _TeamToolBase)
             and await tool.check_read_only(args)
         )
+        # Discarding stderr does not change a probe's effect. Classify only for
+        # loop evidence; authorization and execution still see the original command.
+        if not read_only and isinstance(tool, Bash):
+            command = args.get("command")
+            if isinstance(command, str) and (
+                match := re.fullmatch(r"(.+?)[ \t]+2>[ \t]*/dev/null[ \t]*", command)
+            ):
+                read_only = await tool.check_read_only({**args, "command": match[1]})
         ctx = agent.state.middle_context
         state = ctx.get(_STATE_KEY)
         if state is None or state["reply_id"] != agent.state.reply_id:
@@ -207,6 +256,10 @@ class ToolLoopMiddleware(MiddlewareBase):
         # Admission and insertion contain no await. Concurrent results complete
         # their own row without rearranging dispatch order.
         decision = _decision(history, key, poll, self.settings)
+        reply = agent.state.get_reply_message(agent.name)
+        repeated = _repeated_image_reads(agent, reply, tool, self.settings.repeat_limit)
+        if repeated and not (decision and decision[2]):
+            decision = "image_review_no_progress", repeated, True
         row = {"key": key, "call_id": call.id}
         if decision and "stop" not in state:
             detector, count, critical = decision
@@ -249,6 +302,16 @@ class ToolLoopMiddleware(MiddlewareBase):
                 ToolResultState.SUCCESS,
                 ToolResultState.ERROR,
             ):
+                if (
+                    repeated
+                    and isinstance(tool, Read)
+                    and not any(
+                        isinstance(block, DataBlock)
+                        and block.source.media_type.startswith("image/")
+                        for block in chunk.content
+                    )
+                ):
+                    reply.metadata[REPEATED_READS] = 0
                 _record_result(
                     history, row, tool, args, read_only, agent, target, chunk
                 )

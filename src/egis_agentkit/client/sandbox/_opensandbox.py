@@ -23,7 +23,7 @@ from opensandbox.models.filesystem import WriteEntry
 from opensandbox.models.sandboxes import Host, SandboxFilter, SandboxState, Volume
 
 from egis_agentkit.client.nacos._settings import SandboxConfig
-from egis_agentkit.errors import AgentKitError, Conflict, Forbidden
+from egis_agentkit.errors import AgentKitError, Conflict, Forbidden, WorkspaceProbeError
 
 from ._models import SandboxInstance, SandboxMount
 from ._protocol import SandboxConnectionError, SandboxInstanceNotFound
@@ -80,7 +80,7 @@ class OpenSandboxClient:
         )
 
     @asynccontextmanager
-    async def _request(self, *, file_path=None):
+    async def _request(self, *, file_path=None, instance_request=False):
         """只有明确的实例 404 可触发重建；文件 404 保持文件缺失语义。"""
         try:
             yield
@@ -95,9 +95,13 @@ class OpenSandboxClient:
             if status == 404:
                 if file_path is not None:
                     raise FileNotFoundError(file_path) from None
-                raise SandboxInstanceNotFound() from None
+                if instance_request:
+                    raise SandboxInstanceNotFound() from None
+                raise SandboxConnectionError() from None
             if status == 403:
                 raise Forbidden("沙箱服务拒绝当前访问") from None
+            if status in {408, 429, 502, 503, 504}:
+                raise SandboxConnectionError() from None
             raise AgentKitError("沙箱服务请求失败", 502) from None
         except httpx.HTTPError:
             raise SandboxConnectionError() from None
@@ -186,17 +190,20 @@ class OpenSandboxClient:
                 raise Conflict("当前沙箱状态不支持恢复")
 
     async def renew_instance(self, timeout_seconds):
-        async with self._request():
+        async with self._request(instance_request=True):
             await self._sandbox.renew(timedelta(seconds=timeout_seconds))
 
     async def check_connection(self, *, reconnect=False):
         """控制面状态和执行面分别核验；不因网络失败创建新实例。"""
         if self._sandbox is None:
             raise SandboxInstanceNotFound()
-        async with self._request():
+        async with self._request(instance_request=True):
             instance = self._instance(await self._sandbox.get_info())
-            if instance.state != "running":
-                return instance
+        if instance.id != self.instance_id:
+            raise WorkspaceProbeError("instance", "identity_mismatch", retryable=False)
+        if instance.state != "running":
+            return instance
+        async with self._request():
             if reconnect:
                 previous = self._sandbox
                 await self.connect_instance(instance)
@@ -210,7 +217,7 @@ class OpenSandboxClient:
         sandbox, self._sandbox = self._sandbox, None
         if sandbox is not None:
             try:
-                async with self._request():
+                async with self._request(instance_request=True):
                     await sandbox.pause()
             except SandboxInstanceNotFound:
                 # 实例已过期等价于已关闭，不能阻止项目删除；其他错误仍传播。
@@ -227,7 +234,7 @@ class OpenSandboxClient:
                 await sandbox.close()
 
     async def destroy_instance(self, identifier):
-        async with self._management() as manager:
+        async with self._management() as manager, self._request(instance_request=True):
             await manager.kill_sandbox(identifier)
 
     @staticmethod

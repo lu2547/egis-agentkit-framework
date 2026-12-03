@@ -118,3 +118,24 @@ def test_access_log_can_be_disabled_without_disabling_rejection_logs(capsys):
     assert event["request_id"] == response.headers["x-request-id"]
     assert event["context"]["category"] == "business"
     assert event["context"]["route"] == "<unmatched>"
+
+
+def test_workspace_error_reports_retryability_without_upstream_details():
+    from egis_agentkit.errors import WorkspaceProbeError
+
+    app = FastAPI()
+    register_exception_handlers(app)
+
+    @app.get("/probe")
+    async def probe():
+        raise WorkspaceProbeError("network", "unavailable", retryable=True)
+
+    body = TestClient(app).get("/probe")
+    assert body.status_code == 503
+    assert body.json() == {
+        "detail": str(WorkspaceProbeError("network", "unavailable", retryable=True)),
+        "code": "workspace_probe_failed",
+        "stage": "network",
+        "reason": "unavailable",
+        "retryable": True,
+    }

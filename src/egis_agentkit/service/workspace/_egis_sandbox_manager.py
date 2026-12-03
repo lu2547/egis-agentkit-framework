@@ -30,12 +30,27 @@ from egis_agentkit.client.nacos._settings import (
     WorkspaceProbeConfig,
 )
 from egis_agentkit.client.sandbox import SandboxClient, SandboxInstanceNotFound
+from egis_agentkit.core.session._context import workspace_probe_failure
 from egis_agentkit.core.workspace._egis_sandbox_workspace import EgisSandboxWorkspace
 from egis_agentkit.core.workspace._identity import sandbox_binding_for, workspace_id_for
 from egis_agentkit.errors import Conflict, Forbidden, NotFound, WorkspaceProbeError
 from egis_agentkit.storage.project._files import ProjectFileStorage
 
 logger = logging.getLogger(__name__)
+
+
+@asynccontextmanager
+async def _report_workspace_failure(session_id):
+    workspace_probe_failure.set(None)
+    try:
+        yield
+    except WorkspaceProbeError as exc:
+        workspace_probe_failure.set((session_id, exc))
+        raise
+    except SandboxInstanceNotFound:
+        error = WorkspaceProbeError("instance", "missing", retryable=True)
+        workspace_probe_failure.set((session_id, error))
+        raise error from None
 
 
 class EgisSandboxManager(WorkspaceManagerBase):
@@ -143,7 +158,10 @@ class EgisSandboxManager(WorkspaceManagerBase):
     async def renew_workspace(self, workspace):
         """从回复开始到结束持有使用计数，续期失败时终止执行而不重放命令。"""
         identifier = workspace.runtime_binding_id
-        async with self._distributed_lock(identifier):
+        async with (
+            _report_workspace_failure(workspace.egis_session_id),
+            self._distributed_lock(identifier),
+        ):
             # 1. 先在回收锁内登记使用者，不能租用已经被其他请求替换的句柄。
             async with self._lock:
                 entry = self._cache.get(identifier)
@@ -219,7 +237,7 @@ class EgisSandboxManager(WorkspaceManagerBase):
         annotate_runtime(name="chat.run")
         # 项目目录由 ProjectFileManager 管理，此处只选择用户工作区的执行环境。
         runtime_id = sandbox_binding_for(user_id, project_id, agent_id, session_id)
-        async with self._instance_lock(runtime_id):
+        async with _report_workspace_failure(session_id), self._instance_lock(runtime_id):
             async with self._lock:
                 self._require_open(user_id, project_id)
             with trace_phase("workspace.cache_check"):
@@ -247,7 +265,7 @@ class EgisSandboxManager(WorkspaceManagerBase):
                     self._failed_workspaces.pop(runtime_id, None)
                     self._building[runtime_id] = (user_id, project_id)
                 try:
-                    workspace = await self._build_workspace(
+                    workspace = await self._build_available_workspace(
                         runtime_id, user_id, project_id, agent_id, session_id
                     )
                     async with self._lock:
@@ -382,9 +400,32 @@ class EgisSandboxManager(WorkspaceManagerBase):
                 self._cache[runtime_id] = (workspace, time.monotonic())
 
     async def _renew_active_workspace(self, workspace):
+        loop = asyncio.get_running_loop()
+        next_renewal = loop.time() + self.settings.renew_interval_seconds
+        next_probe = loop.time() + self.probe_settings.interval_seconds
         while True:
-            await asyncio.sleep(self.settings.renew_interval_seconds)
-            await workspace.renew_workspace()
+            await asyncio.sleep(max(0, min(next_renewal, next_probe) - loop.time()))
+            if loop.time() >= next_renewal:
+                await workspace.renew_workspace()
+                next_renewal = loop.time() + self.settings.renew_interval_seconds
+            if loop.time() >= next_probe:
+                await workspace.check_active_instance()
+                next_probe = loop.time() + self.probe_settings.interval_seconds
+
+    async def _build_available_workspace(
+        self, runtime_id, user_id, project_id, agent_id, session_id
+    ):
+        # The provider can expire an instance between discovery and its first probe.
+        # A fresh build repeats ownership-aware discovery under the same binding lock.
+        for attempt in range(self.probe_settings.retry_attempts):
+            try:
+                return await self._build_workspace(
+                    runtime_id, user_id, project_id, agent_id, session_id
+                )
+            except SandboxInstanceNotFound:
+                if attempt + 1 == self.probe_settings.retry_attempts:
+                    raise
+                await asyncio.sleep(self.probe_settings.retry_delay_seconds)
 
     @staticmethod
     async def _close_workspace_safely(workspace):

@@ -63,4 +63,8 @@ class WorkspaceProbeError(AgentKitError):
             "runtime": "沙箱运行环境未就绪",
             "storage": "项目存储未就绪",
         }
-        super().__init__(messages[stage], 503)
+        message = messages[stage]
+        if stage == "instance" and reason == "missing":
+            message = "沙箱实例已失效"
+        action = "请稍后重试当前任务" if retryable else "请联系管理员检查工作区配置"
+        super().__init__(f"{message}，{action}。", 503)

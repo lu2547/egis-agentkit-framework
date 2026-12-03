@@ -377,3 +377,123 @@ async def test_glob_skips_non_utf8_paths_before_pagination(
             )
         ]
         assert chunks[-1].state == "success" and "周报内容" in str(chunks[-1].content)
+
+
+@pytest.mark.asyncio
+async def test_active_loss_is_detected_before_renewal_and_never_replays_work(
+    tmp_path, native_gateway
+):
+    from egis_agentkit.errors import WorkspaceProbeError
+
+    manager = build_manager(tmp_path, client_factory=TestSandboxClient)
+    manager.probe_settings = manager.probe_settings.model_copy(
+        update={"interval_seconds": 0.02}
+    )
+    manager.files.initialize_project("alice", "project")
+    async with manager:
+        workspace = await manager.get_workspace(
+            "alice", "agent", "s", project_id="project"
+        )
+        executed = []
+        with pytest.raises(WorkspaceProbeError) as caught:
+            async with asyncio.timeout(2), manager.renew_workspace(workspace):
+                executed.append("side effect")
+                workspace.client.instances.clear()
+                await asyncio.Event().wait()
+        assert executed == ["side effect"]
+        assert (caught.value.stage, caught.value.reason, caught.value.retryable) == (
+            "instance",
+            "missing",
+            True,
+        )
+        from egis_agentkit.core.session._context import workspace_probe_failure
+
+        assert workspace_probe_failure.get() == ("s", caught.value)
+        recovered = await manager.get_workspace(
+            "alice", "agent", "s", project_id="project"
+        )
+        assert recovered is not workspace
+
+
+@pytest.mark.asyncio
+async def test_retryable_gateway_probe_recovers_without_a_second_sandbox(
+    tmp_path, native_gateway
+):
+    from unittest.mock import AsyncMock
+
+    events = []
+    manager = build_manager(
+        tmp_path, client_factory=partial(TestSandboxClient, events=events)
+    )
+    manager.files.initialize_project("alice", "project")
+    async with manager:
+        first = await manager.get_workspace("alice", "agent", "s", project_id="project")
+        first._checks._checked_light = None
+        first._gateway.health = AsyncMock(side_effect=[False, True])
+        assert (
+            await manager.get_workspace("alice", "agent", "s", project_id="project")
+            is first
+        )
+        assert len([e for e in events if e[0] == "create"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_confirmed_loss_while_preparing_rebuilds_within_original_request(
+    tmp_path, native_gateway
+):
+    events = []
+    instances = {}
+
+    class LostDuringProvision(TestSandboxClient):
+        async def renew_instance(self, timeout_seconds):
+            if len([e for e in self.events if e[0] == "create"]) == 1:
+                self.instances.clear()
+            await super().renew_instance(timeout_seconds)
+
+    manager = build_manager(
+        tmp_path,
+        client_factory=partial(LostDuringProvision, instances=instances, events=events),
+    )
+    manager.files.initialize_project("alice", "project")
+    async with manager:
+        workspace = await manager.get_workspace(
+            "alice", "agent", "s", project_id="project"
+        )
+        assert workspace.sandbox_id in instances
+        assert [e[0] for e in events].count("create") == 2
+
+
+@pytest.mark.asyncio
+async def test_transient_renewal_resumes_safely_before_and_during_reply(
+    tmp_path, native_gateway
+):
+    from unittest.mock import AsyncMock
+
+    from egis_agentkit.client.sandbox import SandboxConnectionError
+
+    manager = build_manager(tmp_path, client_factory=TestSandboxClient)
+    manager.settings = manager.settings.model_copy(
+        update={"renew_interval_seconds": 0.02}
+    )
+    manager.probe_settings = manager.probe_settings.model_copy(
+        update={"retry_delay_seconds": 0.001}
+    )
+    manager.files.initialize_project("alice", "project")
+    async with manager:
+        ws = await manager.get_workspace("alice", "agent", "s", project_id="project")
+        recovered = asyncio.Event()
+        responses = iter([False, True, False, True])
+
+        async def renew(_):
+            if not next(responses):
+                raise SandboxConnectionError()
+            if len(completed) == 1:
+                recovered.set()
+
+        completed = []
+        ws.client.renew_instance = AsyncMock(side_effect=renew)
+        async with asyncio.timeout(2), manager.renew_workspace(ws):
+            completed.append("effect")
+            await recovered.wait()
+        assert completed == ["effect"]
+        assert ws.client.renew_instance.await_count == 4

@@ -42,26 +42,11 @@ class _EgisSandboxChecks:
     async def check_ready(self, *, full=False):
         """先核验实例，再按检查预算确认工具和存储可用，成功才发布就绪状态。"""
         async with self._lock:
-            workspace, policy = self.workspace, self.workspace.probe_settings
+            policy = self.workspace.probe_settings
             stage = "instance"
             try:
                 # 1. 控制面与执行面分开确认；仅重试查询/同实例重连。
-                instance = await self._check_connection()
-                if instance.id != workspace.sandbox_id or any(
-                    instance.metadata.get(k) != v
-                    for k, v in workspace.sandbox_metadata.items()
-                ):
-                    raise WorkspaceProbeError(
-                        "instance", "identity_mismatch", retryable=False
-                    )
-                if instance.state != "running":
-                    raise WorkspaceProbeError(
-                        "instance",
-                        "not_running"
-                        if instance.state == "paused"
-                        else "state_unavailable",
-                        retryable=instance.state == "paused",
-                    )
+                await self.check_instance(allow_reconnect=True)
                 now = time.monotonic()
                 deep = (
                     full
@@ -76,15 +61,15 @@ class _EgisSandboxChecks:
                 # 2. 轻量检查验证真正的命令执行和网关，不把续期当成工具可用。
                 if light:
                     stage = "network"
-                    await self._run_bounded(stage, self._check_command())
+                    await self._run_probe(stage, self._check_command)
                     stage = "runtime"
-                    await self._run_bounded(stage, self._check_gateway())
+                    await self._run_probe(stage, self._check_gateway)
                 # 3. 完整检查验证当前依赖和持久挂载，不在每个工具调用前重复执行。
                 if deep:
                     stage = "runtime"
-                    await self._run_bounded(stage, self._check_runtime())
+                    await self._run_probe(stage, self._check_runtime)
                     stage = "storage"
-                    await self._run_bounded(stage, self._check_storage())
+                    await self._run_probe(stage, self._check_storage)
                     self._checked_full = time.monotonic()
                 if light:
                     self._checked_light = time.monotonic()
@@ -118,14 +103,13 @@ class _EgisSandboxChecks:
                     "checked_at": datetime.now(timezone.utc).isoformat(),
                 }
 
-    async def _check_connection(self):
+    async def _check_provider(self, operation):
+        """Timeouts and transient transport errors may retry an idempotent request."""
         policy = self.workspace.probe_settings
         for attempt in range(policy.retry_attempts):
             try:
                 async with asyncio.timeout(policy.timeout_seconds):
-                    return await self.workspace.client.check_connection(
-                        reconnect=attempt > 0
-                    )
+                    return await operation(attempt)
             except (SandboxConnectionError, TimeoutError):
                 if attempt + 1 == policy.retry_attempts:
                     raise WorkspaceProbeError(
@@ -133,18 +117,53 @@ class _EgisSandboxChecks:
                     ) from None
                 await asyncio.sleep(policy.retry_delay_seconds)
 
+    async def renew(self):
+        workspace = self.workspace
+        await self._check_provider(
+            lambda _: workspace.client.renew_instance(
+                workspace.settings.timeout_seconds
+            )
+        )
+
+    async def check_instance(self, *, allow_reconnect):
+        workspace = self.workspace
+        expected_id = workspace.sandbox_id
+        instance = await self._check_provider(
+            lambda attempt: workspace.client.check_connection(
+                reconnect=allow_reconnect and attempt > 0
+            )
+        )
+        if instance.id != expected_id or any(
+            instance.metadata.get(k) != v for k, v in workspace.sandbox_metadata.items()
+        ):
+            raise WorkspaceProbeError("instance", "identity_mismatch", retryable=False)
+        if instance.state in {"terminated", "failed"}:
+            raise SandboxInstanceNotFound()
+        if instance.state != "running":
+            paused = instance.state == "paused"
+            raise WorkspaceProbeError(
+                "instance",
+                "not_running" if paused else "state_unavailable",
+                retryable=paused,
+            )
+
+    async def _run_probe(self, stage, operation):
+        """Only repeat readiness checks. User tools never enter this retry loop."""
+        policy = self.workspace.probe_settings
+        for attempt in range(policy.retry_attempts):
+            try:
+                return await self._run_bounded(stage, operation())
+            except WorkspaceProbeError as exc:
+                if not exc.retryable or attempt + 1 == policy.retry_attempts:
+                    raise
+                await asyncio.sleep(policy.retry_delay_seconds)
+
     async def _run_bounded(self, stage, operation):
         try:
             async with asyncio.timeout(self.workspace.probe_settings.timeout_seconds):
                 await operation
-        except WorkspaceProbeError:
+        except (WorkspaceProbeError, SandboxInstanceNotFound):
             raise
-        except SandboxInstanceNotFound:
-            raise
-        except SandboxConnectionError:
-            raise WorkspaceProbeError(
-                "network", "unavailable", retryable=True
-            ) from None
         except TimeoutError:
             raise WorkspaceProbeError(stage, "timeout", retryable=True) from None
         except UploadNameConflict:

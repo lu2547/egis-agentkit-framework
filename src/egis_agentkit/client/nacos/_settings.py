@@ -176,6 +176,7 @@ class ToolLoopConfig(ConfigModel):
 
 
 class AgentConfig(ConfigModel):
+    image_review_batch_size: PositiveInt = 5
     tool_loop: ToolLoopConfig = Field(default_factory=ToolLoopConfig)
     catalog: CatalogPaginationConfig = Field(default_factory=CatalogPaginationConfig)
     personal: PersonalConfig = Field(default_factory=PersonalConfig)
@@ -731,7 +732,16 @@ class ModelSelectionConfig(ConfigModel):
     allowed_keys: list[NonEmptyString] = Field(default_factory=list)
 
 
+class ModelGatewayConfig(ConfigModel):
+    max_concurrent_calls: PositiveInt = 4
+    repeat_sentence_limit: Annotated[int, Field(strict=True, ge=2)] = 16
+    max_retry_after_seconds: NonNegativeSeconds = 30
+    max_retries: Annotated[int, Field(strict=True, ge=0, le=3)] = 1
+    rate_limit_codes: list[NonEmptyString] = Field(default_factory=list)
+
+
 class ModelConfig(ConfigModel):
+    gateway: ModelGatewayConfig = Field(default_factory=ModelGatewayConfig)
     catalog: ModelCatalogConfig
     selection: ModelSelectionConfig
 
