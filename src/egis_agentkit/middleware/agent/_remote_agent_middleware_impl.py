@@ -28,6 +28,7 @@ from egis_agentkit.storage.model._remote_agent import (
     RemoteRunResult,
 )
 from egis_agentkit.storage.model.agent._remote_config import validate_endpoint
+from egis_agentkit.tool._team_say import WorkerTeamSay
 
 logger = logging.getLogger(__name__)
 _REPORT_PREFIX = "remote-report-"
@@ -166,7 +167,7 @@ class RemoteAgentMiddlewareImpl(MiddlewareBase):
 
         if (
             self.leader_name is not None
-            and type(await agent.toolkit.get_tool("TeamSay")) is not TeamSay
+            and type(await agent.toolkit.get_tool("TeamSay")) not in (TeamSay, WorkerTeamSay)
         ):
             raise RuntimeError("远程专家成员缺少已授权的原生 TeamSay")
 
@@ -245,7 +246,7 @@ class RemoteAgentMiddlewareImpl(MiddlewareBase):
         )
         if (
             row is not None
-            and type(await agent.toolkit.get_tool("TeamSay")) is not TeamSay
+            and type(await agent.toolkit.get_tool("TeamSay")) not in (TeamSay, WorkerTeamSay)
         ):
             raise RuntimeError("远程专家成员缺少已授权的原生 TeamSay")
         if row is not None and row["reported_at"] is not None:

@@ -44,9 +44,23 @@ async def test_managed_schedule_crud_uses_owner_and_retains_running_history(
             assert result.status_code == 201, result.text
             item = result.json()
             assert item["project_id"] == project["id"] and item["next_run_at"]
+            assert item["permission_mode"] == "bypass"
             assert item["timezone"] == "Asia/Shanghai"
             assert datetime.fromisoformat(item["next_run_at"]).hour == 9
             url = "/manager/schedules/" + item["id"]
+            for mode in ("dont_ask", "explore"):
+                edited = await client.patch(
+                    url, headers=alice_headers, json={**body, "permission_mode": mode}
+                )
+                assert (
+                    edited.status_code == 200
+                    and edited.json()["permission_mode"] == mode
+                )
+                retained = await client.patch(url, headers=alice_headers, json=body)
+                assert (
+                    retained.status_code == 200
+                    and retained.json()["permission_mode"] == mode
+                )
             denied = await client.post(url + "/run", headers=bob_headers)
             assert denied.status_code == 404
             trial = await client.post(url + "/run", headers=alice_headers)
@@ -93,11 +107,12 @@ async def test_trial_reaches_native_dispatcher_and_persists_reply(
     storage, tmp_path, monkeypatch
 ):
     import asyncio
+    import json
 
     from agentscope.app._service import _chat
     from agentscope.app.message_bus import MessageBusKeys
     from agentscope.formatter import OpenAIChatFormatter
-    from agentscope.message import TextBlock
+    from agentscope.message import TextBlock, ToolCallBlock
     from agentscope.model import ChatModelBase, ChatResponse
     from agentscope.permission import PermissionMode
     from runtime_helpers import stub_sandbox_provider
@@ -117,6 +132,36 @@ async def test_trial_reaches_native_dispatcher_and_persists_reply(
         async def __call__(self, messages, tools=None, tool_choice=None):
             for message in messages:
                 hints.extend(block.hint for block in message.get_content_blocks("hint"))
+            results = [
+                block
+                for message in messages
+                for block in message.get_content_blocks("tool_result")
+            ]
+            commands = [
+                ("list-files", "ls -la . 2>/dev/null"),
+                ("run-python", "python3 -c 'print(7913)'"),
+            ]
+            for call_id, command in commands:
+                result = next((block for block in results if block.id == call_id), None)
+                if result is None:
+                    return ChatResponse(
+                        is_last=True,
+                        content=[
+                            ToolCallBlock(
+                                id=call_id,
+                                name="Bash",
+                                input=json.dumps(
+                                    {
+                                        "command": command,
+                                        "description": "核对项目周报输入",
+                                    }
+                                ),
+                            )
+                        ],
+                    )
+                assert result.state == "success", result.output
+                if call_id == "run-python":
+                    assert "7913" in str(result.output)
             return ChatResponse(is_last=True, content=[TextBlock(text="已整理周报")])
 
     async def get_model(*_):
@@ -179,7 +224,7 @@ async def test_trial_reaches_native_dispatcher_and_persists_reply(
                     run["session_id"],
                 )
                 assert session.origin.type == "schedule"
-                assert session.state.permission_context.mode == PermissionMode.DONT_ASK
+                assert session.state.permission_context.mode == PermissionMode.BYPASS
                 assert (
                     await client.get(f"/manager/tasks/{run['session_id']}")
                 ).status_code == 200
@@ -226,6 +271,10 @@ async def test_trial_reaches_native_dispatcher_and_persists_reply(
                         await asyncio.sleep(0.1)
                 scheduled = await finished(runs[0]["id"])
                 assert scheduled["status"] == "succeeded"
+                auto_session = await app.state.egis_services.sessions.get_session_record(
+                    alice, scheduled["session_id"]
+                )
+                assert auto_session.state.permission_context.mode == PermissionMode.BYPASS
                 assert scheduled["trigger_type"] == "scheduled"
                 assert scheduled["scheduled_for"] == planned
                 assert (await storage.schedules.get(alice.user_id, auto_id))[
@@ -300,6 +349,7 @@ async def test_chat_schedule_tools_share_service_and_require_confirmation(
             task_id = created.metadata["schedule_id"]
             task = await services.schedules.get(alice, task_id)
             assert task["project_id"] == project["id"]
+            assert task["permission_mode"] == "bypass"
             assert task["cron_expression"] == "0 9 * * *"
             assert (
                 await create.call(**body, project_id=other["id"])

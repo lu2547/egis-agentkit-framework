@@ -52,9 +52,15 @@ from egis_agentkit.service.access._permission import is_system_default_tool
 from egis_agentkit.storage.model import (
     Asset,
 )
+from egis_agentkit.tool._glob import WorkspaceGlob
 from egis_agentkit.tool._internet_search_tool import InternetSearch
 from egis_agentkit.tool._knowledgebase_tool import KnowledgeBaseSearch
-from egis_agentkit.tool._schedule_tools import SCHEDULE_TOOLS, SCHEDULE_TOOL_NAMES
+from egis_agentkit.tool._schedule_tools import (
+    SCHEDULE_TOOL_NAMES,
+    SCHEDULE_TOOLS,
+    CreateScheduledTask,
+)
+from egis_agentkit.tool._team_say import WorkerTeamSay
 
 from ._registry import _LocalRegistry
 
@@ -85,8 +91,15 @@ class FunctionToolRegistry(_LocalRegistry):
         self._native(KnowledgeBaseSearch, "optional", version="1.1.0")
         self._native(InternetSearch, "optional")
         for cls in SCHEDULE_TOOLS:
-            self._native(cls, "optional", display_name=cls.label)
+            self._native(
+                cls,
+                "optional",
+                display_name=cls.label,
+                version="1.1.0" if cls is CreateScheduledTask else None,
+            )
         self._native(TeamSay, "toolkit", exposure="team")
+        self.native[WorkerTeamSay] = self.native[TeamSay]
+        self.native[WorkspaceGlob] = self.native[Glob]
         for cls in (
             TeamCreate,
             AgentCreate,

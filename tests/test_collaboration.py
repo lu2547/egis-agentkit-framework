@@ -351,6 +351,74 @@ async def test_expert_cannot_lead_collaboration(storage, tmp_path):
             )
 
 
+async def _check_team_delivery(storage, bus, task, member, peer):
+    import json
+
+    from agentscope.app._tool import TeamSay
+    from agentscope.app.middleware import TeamMemberLoopMiddleware
+    from agentscope.message import ToolCallBlock, ToolResultBlock
+
+    from egis_agentkit.core.agent._runtime import AgentKitAgent
+
+    def agent(session_id, agent_id, name, role, middlewares=None):
+        tool = TeamSay(storage, bus, None, "alice", session_id, agent_id, role=role)
+        return AgentKitAgent(
+            name=name,
+            system_prompt="",
+            model=None,
+            toolkit=Toolkit(tools=[tool]),
+            middlewares=middlewares,
+        )
+
+    leader_record = await storage.get_agent("alice", task["agent_id"])
+    leader = agent(
+        task["session_id"], task["agent_id"], leader_record.data.name, "leader"
+    )
+    loop = TeamMemberLoopMiddleware(leader_name=leader.name)
+    worker = agent(member.session_id, member.agent_id, "writer", "worker", [loop])
+    leader_inbox = MessageBusKeys.inbox(task["session_id"])
+    peer_inbox = MessageBusKeys.inbox(peer.session_id)
+    await bus.queue_drain(leader_inbox)
+
+    for args in ({}, {"to": None}):
+        call = ToolCallBlock(
+            id="report", name="TeamSay", input=json.dumps({"content": "已完成", **args})
+        )
+        chunks = [chunk async for chunk in worker.toolkit.call_tool(call, worker.state)]
+        result = ToolResultBlock(
+            id=call.id,
+            name=call.name,
+            state=chunks[-1].state,
+            output=chunks[-1].content,
+        )
+        worker.state.context.append(
+            Msg(
+                id=worker.state.reply_id,
+                name=worker.name,
+                role="assistant",
+                content=[call, result],
+            )
+        )
+        assert loop._last_tool_call_reports_to_leader(worker)
+        received = await bus.queue_drain(leader_inbox)
+        assert len(received) == 1 and "已完成" in str(received)
+        assert await bus.queue_drain(peer_inbox) == []
+
+    peer_record = await storage.get_agent("alice", peer.agent_id)
+    address = f"{peer_record.data.name}@{peer.agent_id[:8]}"
+    report = await worker.toolkit.get_tool("TeamSay")
+    await report(content="请核对", to=address)
+    assert "请核对" in str(await bus.queue_drain(peer_inbox))
+    assert await bus.queue_drain(leader_inbox) == []
+
+    announce = await leader.toolkit.get_tool("TeamSay")
+    await announce(content="请查看新要求")
+    for session_id in (member.session_id, peer.session_id):
+        assert "请查看新要求" in str(
+            await bus.queue_drain(MessageBusKeys.inbox(session_id))
+        )
+
+
 @pytest.mark.asyncio
 async def test_pending_invitation_runs_on_user_input_with_bound_native_workers(
     storage, tmp_path
@@ -444,6 +512,8 @@ async def test_pending_invitation_runs_on_user_input_with_bound_native_workers(
                 MessageBusKeys.inbox(second_member.session_id)
             )
             assert "请共同完成报告" in str(second_inbox)
+            await _check_team_delivery(storage, bus, task, member, second_member)
+
             await apply_invitations(
                 alice,
                 scope,

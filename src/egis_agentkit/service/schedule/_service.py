@@ -108,8 +108,10 @@ class ScheduleService:
                 raise NotFound(f"项目文件不存在或不可访问：{entry}")
 
     async def _check_settings(self, user, settings):
-        if settings.permission_mode == "explore":
-            self.sessions.validate_permission_mode(PermissionMode.EXPLORE)
+        if settings.permission_mode != "dont_ask":
+            self.sessions.validate_permission_mode(
+                PermissionMode(settings.permission_mode)
+            )
         if settings.model_key is not None:
             config = self.models.config.snapshot.model.selection
             if not config.allow_override:
@@ -157,6 +159,10 @@ class ScheduleService:
             changes = {"enabled": settings, "next_run_at": following}
             project_id = current["project_id"]
         else:
+            if "permission_mode" not in settings.model_fields_set:
+                settings = settings.model_copy(
+                    update={"permission_mode": current["permission_mode"]}
+                )
             changes = _schedule_values(settings, now, require_future=False)
             project_id = settings.project_id
         async with self.projects.guard(user, project_id):
@@ -236,13 +242,11 @@ class ScheduleService:
         entries = snapshot.get("files", [])
         async with self.projects.guard(user, project_id):
             await self.check_files(user, project_id, entries)
+        mode = PermissionMode(snapshot.get("permission_mode", "dont_ask"))
+        if mode != PermissionMode.DONT_ASK:
+            self.sessions.validate_permission_mode(mode)
         session = await self._find_session(user, run)
-        if session is None:
-            mode = (
-                PermissionMode.EXPLORE
-                if snapshot.get("permission_mode") == "explore"
-                else PermissionMode.DONT_ASK
-            )
+        if session is None or session.state.permission_context.mode != mode:
             name_limit = self.sessions.config.snapshot.session.naming.create_max_length
             view = await self.sessions.add_session(
                 user,

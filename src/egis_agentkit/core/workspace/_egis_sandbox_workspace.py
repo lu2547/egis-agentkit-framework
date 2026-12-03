@@ -28,7 +28,7 @@ from uuid import uuid4
 
 from agentscope.message import Base64Source, DataBlock, URLSource
 from agentscope.skill import Skill
-from agentscope.tool import Bash, Read
+from agentscope.tool import Bash, Glob, Read
 from agentscope.workspace._gateway_client import GatewayMCPClient
 from agentscope.workspace._sandboxed_base import SandboxedWorkspaceBase
 from agentscope.workspace._utils import _GATEWAY_BASE_REQUIREMENTS, UV_VERSION
@@ -46,6 +46,7 @@ from egis_agentkit.client.sandbox import SandboxClient, SandboxMount
 from egis_agentkit.errors import Conflict, Forbidden
 from egis_agentkit.storage.project._files import ProjectFileStorage
 from egis_agentkit.storage.skill._version import SkillVersionStorage
+from egis_agentkit.tool._glob import WorkspaceGlob
 
 from ._checks._egis_sandbox_checks import _EgisSandboxChecks
 from ._egis_sandbox_backend import EgisSandboxBackend
@@ -220,6 +221,10 @@ class EgisSandboxWorkspace(SandboxedWorkspaceBase):
                         )
                     ),
                     backend=backend,
+                )
+            elif type(tool) is Glob:
+                tool = WorkspaceGlob(
+                    backend=backend, glob_helper_path=self._glob_helper_path
                 )
             elif tool.name == "Read" and self._read_guard_factory is not None:
                 tool = Read(

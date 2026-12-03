@@ -113,7 +113,7 @@ class ScheduleInput(ScheduleTiming):
     name: str = Field(min_length=1, max_length=80)
     description: str = Field(min_length=1, max_length=4000)
     model_key: str | None = Field(default=None, min_length=1, max_length=128)
-    permission_mode: Literal["dont_ask", "explore"] = "dont_ask"
+    permission_mode: Literal["bypass", "dont_ask", "explore"] = "bypass"
     stateful: bool = False
     files: list[Annotated[str, Field(min_length=1, max_length=512)]] = Field(
         default_factory=list, max_length=50

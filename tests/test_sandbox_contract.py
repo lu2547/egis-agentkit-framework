@@ -302,3 +302,78 @@ async def test_overlapping_closes_wait_for_each_other_and_keep_gets_blocked(
             proceed.set()
             await asyncio.gather(first, second)
         assert not manager._cache
+
+
+@pytest.mark.asyncio
+async def test_glob_skips_non_utf8_paths_before_pagination(
+    tmp_path, native_gateway, monkeypatch
+):
+    import json
+
+    from agentscope.message import ToolCallBlock
+    from agentscope.state import AgentState
+    from agentscope.tool import Toolkit
+
+    manager = build_manager(tmp_path, client_factory=TestSandboxClient)
+    manager.files.initialize_project("alice", "project")
+    async with manager:
+        workspace = await manager.get_workspace(
+            "alice", "agent", "session", project_id="project"
+        )
+        toolkit = Toolkit(tools=await workspace.list_tools())
+        glob = await toolkit.get_tool("Glob")
+        valid_file = tmp_path / "周报.txt"
+        valid_file.write_text("周报内容", encoding="utf-8")
+        state = AgentState()
+        paths = ["bad\udcf5.xlsx", str(valid_file), "folder\udcfe/data.txt", "end.txt"]
+        # POSIX Python represents undecodable directory entries with surrogateescape.
+        helper = tmp_path / "fixture_glob.py"
+        helper.write_text(
+            'from pathlib import Path\nprint(Path(__file__).with_suffix(".json").read_text("ascii"))',
+            encoding="utf-8",
+        )
+        matches = helper.with_suffix(".json")
+        matches.write_text(json.dumps(paths), encoding="ascii")
+        monkeypatch.setattr(glob, "_glob_helper_path", str(helper))
+
+        async def page(offset):
+            args = {
+                "pattern": "**/*",
+                "path": str(tmp_path),
+                "head_limit": 1,
+                "offset": offset,
+            }
+            chunks = [
+                chunk
+                async for chunk in toolkit.call_tool(
+                    ToolCallBlock(
+                        id=f"glob-{offset}", name="Glob", input=json.dumps(args)
+                    ),
+                    state,
+                )
+            ]
+            result = chunks[-1]
+            assert result.state == "success"
+            result.model_dump_json().encode("utf-8")
+            return result.content[0].text
+
+        first = await page(0)
+        assert str(valid_file) in first and "end.txt" not in first and "跳过 2" in first
+        second = await page(1)
+        assert "end.txt" in second and str(valid_file) not in second
+
+        matches.write_text(json.dumps(paths[:1]), encoding="ascii")
+        assert "跳过 1" in await page(0)
+
+        chunks = [
+            chunk
+            async for chunk in toolkit.call_tool(
+                ToolCallBlock(
+                    id="read",
+                    name="Read",
+                    input=json.dumps({"file_path": str(valid_file)}),
+                ),
+                state,
+            )
+        ]
+        assert chunks[-1].state == "success" and "周报内容" in str(chunks[-1].content)
