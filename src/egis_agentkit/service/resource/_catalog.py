@@ -194,15 +194,7 @@ class ResourceService:
             raise Forbidden("资源装配用户与会话不一致")
         user = await UserService(self.storage).get(user.user_id)
         # 1. 个人助理使用当前安装项，专家使用定义中的固定绑定。
-        refs = scope.definition["payload"].get("bindings", [])
-        installations = None
-        if scope.definition["agent_type"] == "personal":
-            installations = await self.personal.list_resources(user, "mcp")
-            refs = [
-                {"resource_type": "mcp", "resource_id": rid}
-                for rid, row in installations.items()
-                if row["is_enabled"]
-            ]
+        refs, installations = await self._workspace_mcp_refs(user, scope)
         # 2. 重新解析连接器授权和凭据；不可用连接器不进入本轮工具集。
         mcps = await self.mcps_for_refs(
             user,
@@ -218,6 +210,18 @@ class ResourceService:
         )
         workspace.configure_workspace_resources(tools=tools, mcps=mcps)
         await workspace.list_mcps(agent_id=scope.agent_id, session_id=scope.session_id)
+
+    async def _workspace_mcp_refs(self, user, scope):
+        refs = scope.definition["payload"].get("bindings", [])
+        installations = None
+        if scope.definition["agent_type"] == "personal":
+            installations = await self.personal.list_resources(user, "mcp")
+            refs = [
+                {"resource_type": "mcp", "resource_id": rid}
+                for rid, row in installations.items()
+                if row["is_enabled"]
+            ]
+        return refs, installations
 
     async def selected_for_personal(
         self, user, resource_type, rows=None, *, enabled_only=False, resource_ids=None
@@ -749,7 +753,7 @@ class ResourceService:
             for definition in (pinned, current)
         )
 
-    async def _usable(self, user, asset, scope=None, *, snapshot=None):
+    async def _usable(self, user, asset, scope=None, *, snapshot=None, optional_tools=None):
         """按独立授权或当前执行图校验版本使用权。"""
         if not user.is_enabled or not asset["is_enabled"]:
             return False
@@ -763,8 +767,9 @@ class ResourceService:
                 or scope.definition["agent_type"] != "personal"
             ):
                 return False
-            selected = await self.personal.list_resources(user, "tool")
-            return bool(selected.get(asset["resource_id"], {}).get("is_enabled"))
+            if optional_tools is None:
+                optional_tools = await self.personal.list_resources(user, "tool")
+            return bool(optional_tools.get(asset["resource_id"], {}).get("is_enabled"))
         if is_system_default_tool(asset):
             return self.tool_registry.is_default_tool(asset, scope) and (
                 scope is None or getattr(scope, "user_id", None) == user.user_id
@@ -849,13 +854,17 @@ class ResourceService:
             )
         ).is_allowed
 
-    async def _require(self, user, asset, scope=None):
-        snapshot = (await self._read_snapshot(user, [asset])) if scope is None else None
+    async def _require(
+        self, user, asset, scope=None, *, optional_tools=None, snapshot=None
+    ):
+        if snapshot is None and scope is None:
+            snapshot = await self._read_snapshot(user, [asset])
         if not await self._usable(
             snapshot.user if snapshot is not None else user,
             asset,
             scope,
             snapshot=snapshot,
+            optional_tools=optional_tools,
         ):
             raise Forbidden("未获得此资源版本的使用权限")
 
@@ -2018,6 +2027,58 @@ class ResourceService:
             return
         await self.tool_registry.authorize(current_user, scope, agent, tool, parameters)
 
+    async def authorize_session_tools(self, user_id, scope, agent, tools, *, users):
+        """Filter this display pass only. Execution always rechecks the current policy."""
+        if not tools:
+            return []
+        try:
+            user = await users.get(user_id)
+        except AgentKitError:
+            return []
+        native, mcps = [], []
+        for tool in tools:
+            if getattr(tool, "is_mcp", False):
+                source = getattr(tool, "_egis_mcp_client", None)
+                if source is not None and source.name == getattr(tool, "mcp_name", None):
+                    mcps.append(tool)
+            else:
+                native.append(tool)
+        allowed = await self.tool_registry.authorize_many(user, scope, native, agent=agent)
+        allowed_ids = {id(tool) for tool in allowed}
+        if mcps:
+            refs, installations = await self._workspace_mcp_refs(user, scope)
+            names = {tool.mcp_name for tool in mcps}
+            refs = [
+                ref
+                for ref in refs
+                if ref["resource_type"] == "mcp"
+                and self._runtime_name(user, "mcp", ref["resource_id"], None) in names
+            ]
+            clients = await self.mcps_for_refs(
+                user,
+                refs,
+                authorization_scope=scope,
+                installations=installations,
+                skip_unavailable=True,
+                refresh_user=False,
+            )
+            current = {client.name: client for client in clients}
+            for tool in mcps:
+                source = getattr(tool, "_egis_mcp_client", None)
+                expected = current.get(tool.mcp_name)
+                if expected is not None and self._same_mcp_connection(source, expected):
+                    allowed_ids.add(id(tool))
+        return [tool for tool in tools if id(tool) in allowed_ids]
+
+    @staticmethod
+    def _same_mcp_connection(source, current):
+        return (
+            source is not None
+            and source.name == current.name
+            and source.mcp_config == current.mcp_config
+            and credential_fingerprint(source) == credential_fingerprint(current)
+        )
+
     async def authorize_mcp_tool(self, user, scope, tool):
         # 原生网关工具与本地 MCPTool 使用同一协议，二者并非同一具体类型。
         if not getattr(tool, "is_mcp", False):
@@ -2032,9 +2093,7 @@ class ResourceService:
                 continue
             await self._require(user, row, scope)
             current = await self._mcp_client(user, row)
-            if client.mcp_config != current.mcp_config or credential_fingerprint(
-                client
-            ) != credential_fingerprint(current):
+            if not self._same_mcp_connection(client, current):
                 raise Forbidden("连接凭证已变化，请重新发起对话")
             return True
         raise Forbidden("当前会话没有此 MCP 连接")

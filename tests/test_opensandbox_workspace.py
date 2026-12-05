@@ -385,7 +385,7 @@ async def test_skill_partition_rejects_parent_segments(tmp_path, agent_id):
 
 @pytest.mark.asyncio
 async def test_gateway_tool_uses_same_resource_authorization_and_revocation(
-    storage, tmp_path
+    storage, tmp_path, monkeypatch
 ):
     import json
 
@@ -402,7 +402,7 @@ async def test_gateway_tool_uses_same_resource_authorization_and_revocation(
     from egis_agentkit.service.session._preparation import SessionPreparationService
     from egis_agentkit.service.session._session import SessionService
 
-    _, admin, alice, _ = await identities(storage)
+    users, admin, alice, _ = await identities(storage)
     resources = ResourceService(storage, tmp_path, credential_key=Fernet.generate_key())
     await resources.save_mcp(
         admin,
@@ -435,9 +435,10 @@ async def test_gateway_tool_uses_same_resource_authorization_and_revocation(
                 assert "test-key" not in json.dumps(body["mcp_config"])
                 assert params == {"agent_id": scope.agent_id, "session_id": scope.session_id}
                 return 200, b"{}"
-            return 200, json.dumps(
-                [{"name": "echo", "inputSchema": {"type": "object"}}]
-            ).encode()
+            return 200, json.dumps([
+                {"name": name, "inputSchema": {"type": "object"}}
+                for name in ("echo", "search")
+            ]).encode()
 
     async with SessionPreparationService(storage, tmp_path).bind(
         session["session_id"]
@@ -459,6 +460,31 @@ async def test_gateway_tool_uses_same_resource_authorization_and_revocation(
         assert "test-key" not in client.model_dump_json()
         tool = await client.get_tool("echo")
         assert await resources.authorize_mcp_tool(alice, scope, tool) is True
+        sibling = await client.get_tool("search")
+        stale = await client.get_tool("echo")
+        stale_client = gateway.make_client(declaration.model_dump(mode="json"))
+        stale_client._runtime_headers = {}
+        stale._egis_mcp_client = stale_client
+        versions = AsyncMock(wraps=resources._versions)
+        monkeypatch.setattr(resources, "_versions", versions)
+        current_client = AsyncMock(wraps=resources._mcp_client)
+        monkeypatch.setattr(resources, "_mcp_client", current_client)
+        assert await resources.authorize_session_tools(
+            alice.user_id, scope, None, [tool, stale, sibling], users=users
+        ) == [tool, sibling]
+        versions.assert_not_awaited()
+        assert current_client.await_count == 1
+        personal_scope = SimpleNamespace(
+            user_id=alice.user_id, session_id="personal",
+            definition={"agent_type": "personal", "payload": {}},
+        )
+        assert await resources.authorize_session_tools(
+            alice.user_id, personal_scope, None, [tool, sibling], users=users
+        ) == [tool, sibling]
+        await resources.remove_installation(alice, "mcp", "gateway-check")
+        assert await resources.authorize_session_tools(
+            alice.user_id, personal_scope, None, [tool, sibling], users=users
+        ) == []
         grants = GrantService(storage)
         (company_grant,) = [
             grant
@@ -470,6 +496,9 @@ async def test_gateway_tool_uses_same_resource_authorization_and_revocation(
         await grants.revoke(admin, company_grant["id"])
         with pytest.raises(Forbidden):
             await resources.authorize_mcp_tool(alice, scope, tool)
+        assert await resources.authorize_session_tools(
+            alice.user_id, scope, None, [tool, sibling], users=users
+        ) == []
 
 
 @pytest.mark.asyncio

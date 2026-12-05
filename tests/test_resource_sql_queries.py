@@ -282,7 +282,7 @@ async def test_expert_tool_resolution_batches_assets_and_rechecks_root(
     from egis_agentkit.service.agent._agent_manager import AgentManager
     from egis_agentkit.storage.model import AgentDefinition
 
-    _, _, alice, _ = await identities(storage)
+    users, _, alice, _ = await identities(storage)
     resources = ResourceService(storage, tmp_path)
     schema = {"type": "object", "properties": {}}
     refs = []
@@ -328,7 +328,18 @@ async def test_expert_tool_resolution_batches_assets_and_rechecks_root(
     assert len(queries) <= 6, (
         f"10 deployed tools executed {len(queries)} SQL statements"
     )
+
+    async def visible_tools():
+        return await resources.authorize_session_tools(
+            alice.user_id, scope, None, result, users=users
+        )
+
+    with sql_queries(storage) as display_queries:
+        assert await visible_tools() == result
+    print(f"RESOURCE_SQL expert_tool_display count=10 statements={len(display_queries)}")
+    assert len(display_queries) <= 6
     await AgentManager(storage).delete_definition(alice, root["id"])
+    assert await visible_tools() == []
     with pytest.raises(Forbidden):
         await resources.tool_registry.resolve(alice, scope)
 
@@ -608,3 +619,76 @@ async def test_skill_candidate_union_preserves_private_policy_and_admin_system_p
         and page["items"][0]["is_usable"]
     )
     assert not page["items"][1]["is_usable"]
+
+
+async def test_session_display_batch_matches_individual_checks_and_bounds_sql(
+    storage, tmp_path
+):
+    from test_app_http import app_snapshot
+
+    from egis_agentkit.errors import AgentKitError
+    from egis_agentkit.tool._internet_search_tool import InternetSearch
+    from egis_agentkit.tool._knowledgebase_tool import KnowledgeBaseSearch
+
+    users, admin, alice, _ = await identities(storage)
+    config = SimpleNamespace(
+        snapshot=app_snapshot(
+            tmp_path,
+            tool={
+                "knowledge_base": {"query_url": "https://knowledge.example.com/query"}
+            },
+        )
+    )
+    resources = ResourceService(storage, tmp_path, config=config)
+    await resources.seed_builtin_tools()
+    await resources.install(alice, "tool", "KnowledgeBaseSearch")
+    scope = SimpleNamespace(
+        user_id=alice.user_id,
+        session_id="one",
+        definition={"agent_type": "personal", "payload": {}},
+    )
+    tools = [
+        Bash(),
+        Read(),
+        Write(),
+        Edit(),
+        Glob(),
+        Grep(),
+        KnowledgeBaseSearch(config.snapshot.tool.knowledge_base),
+        InternetSearch(),
+        SimpleNamespace(name="Read"),
+    ]
+    agent = SimpleNamespace()
+    allowed = []
+    with sql_queries(storage) as before:
+        for tool in tools:
+            try:
+                await resources.authorize_session_tool(
+                    alice.user_id, scope, None, agent, tool, users=users
+                )
+            except AgentKitError:
+                continue
+            allowed.append(tool)
+    assert allowed == tools[:7]
+    print(f"Individual display authorization: {len(before)} SQL statements")
+    with sql_queries(storage) as after:
+        result = await resources.authorize_session_tools(
+            alice.user_id, scope, agent, tools, users=users
+        )
+    assert result == allowed
+    print(f"Batched display authorization: {len(after)} SQL statements")
+    assert len(after) <= 3 < len(before)
+    await resources.remove_installation(alice, "tool", "KnowledgeBaseSearch")
+    assert (
+        await resources.authorize_session_tools(
+            alice.user_id, scope, agent, tools, users=users
+        )
+        == tools[:6]
+    )
+    await users.update_user(admin, alice.model_copy(update={"is_enabled": False}))
+    assert (
+        await resources.authorize_session_tools(
+            alice.user_id, scope, agent, tools, users=users
+        )
+        == []
+    )

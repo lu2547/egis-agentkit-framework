@@ -5,8 +5,8 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from agentscope.agent import Agent
-from agentscope.app.deps import get_chat_service
 from agentscope.app._service import ChatService
+from agentscope.app.deps import get_chat_service
 from agentscope.app.message_bus import MessageBusKeys
 from agentscope.event import ToolResultEndEvent
 from agentscope.formatter import OpenAIChatFormatter
@@ -96,6 +96,113 @@ async def test_agent_dispatches_knowledge_search_with_another_read_only_tool():
         "KnowledgeBaseSearch": ToolResultState.SUCCESS,
         "memory_search": ToolResultState.SUCCESS,
     }
+
+
+@pytest.mark.parametrize("slow_times_out", [False, True])
+async def test_chat_waits_for_parallel_searches_before_finishing(
+    storage, tmp_path, monkeypatch, slow_times_out
+):
+    from agentscope.app._service import _chat
+    from runtime_helpers import stub_sandbox_provider
+
+    from egis_agentkit.core.session._context import VerifiedChatAuthorization
+
+    stub_sandbox_provider(monkeypatch)
+    monkeypatch.setenv("TEST_MODEL_KEY", "test-only")
+    monkeypatch.setenv(
+        "TEST_DOWNLOAD", "download-secret-with-more-than-thirty-two-bytes"
+    )
+    both_started = asyncio.Event()
+    started = set()
+    query_url = "https://knowledge.example.com/query"
+
+    async def search_response(_transport, request):
+        assert str(request.url) == query_url
+        query = json.loads(request.content)["query"]
+        started.add(query)
+        if len(started) == 2:
+            both_started.set()
+        await asyncio.wait_for(both_started.wait(), timeout=2)
+        if query == "slow":
+            # The actual outcome arrives after the native 10s offload threshold.
+            await asyncio.sleep(10.2)
+            if slow_times_out:
+                raise httpx.ReadTimeout("read timeout", request=request)
+        answer = f"{query} 的检索结果"
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text=sse(
+                "result",
+                {"source": "doc", "status": "ok", "answer": answer, "items": []},
+            )
+            + sse("done", {"status": "ok"}),
+        )
+
+    class SearchModel(ChatModelBase):
+        formatter = OpenAIChatFormatter()
+
+        async def __call__(self, messages, tools=None, tool_choice=None):
+            results = [r for m in messages for r in m.get_content_blocks("tool_result")]
+            if results:
+                content = [TextBlock(text="、".join(sorted(r.state for r in results)))]
+            else:
+                content = [
+                    ToolCallBlock(
+                        id=query,
+                        name="KnowledgeBaseSearch",
+                        input=json.dumps({"query": query}),
+                    )
+                    for query in ("slow", "fast")
+                ]
+            return ChatResponse(is_last=True, content=content)
+
+    async def get_model(*_):
+        return SearchModel(None, "search-test", SearchModel.Parameters(), stream=False)
+
+    monkeypatch.setattr(_chat, "get_model", get_model)
+    monkeypatch.setattr(
+        httpx.AsyncHTTPTransport, "handle_async_request", search_response
+    )
+    _, _, alice, _ = await identities(storage)
+    config = Config(
+        app_snapshot(tmp_path, tool={"knowledge_base": {"query_url": query_url}})
+    )
+    async with NacosClient(NacosBootstrap(server_url="http://unused.test")) as nacos:
+        app = await build_app(
+            config, nacos, engine=storage.engine, manage_logging=False
+        )
+        async with app.router.lifespan_context(app):
+            services = app.state.egis_services
+            personal = await services.personal.get_or_add_definition(alice)
+            session = await services.sessions.add_session(
+                alice, personal["id"], "private", name="并行检索"
+            )
+            await services.resources.install(alice, "tool", "KnowledgeBaseSearch")
+            sid, aid = session["session_id"], session["agent_id"]
+            marker = verified_chat_authorization.set(
+                VerifiedChatAuthorization(
+                    alice.user_id, aid, sid, SecretStr("test-token")
+                )
+            )
+            try:
+                await app.state.chat_service.run(
+                    alice.user_id, sid, aid, UserMsg(name="user", content="综合检索")
+                )
+            finally:
+                verified_chat_authorization.reset(marker)
+            messages, _ = await storage.list_messages(alice.user_id, sid)
+            (reply,) = [m for m in messages if m.role == "assistant"]
+            assert both_started.is_set()
+            assert reply.finished_reason == "completed"
+            assert reply.get_text_content() == (
+                "error、success" if slow_times_out else "success、success"
+            )
+            results = {r.id: r for r in reply.get_content_blocks("tool_result")}
+            assert ("知识库检索超时" if slow_times_out else "slow 的检索结果") in str(
+                results["slow"].output
+            )
+            assert "fast 的检索结果" in str(results["fast"].output)
 
 
 async def query_tool(stream, *, http_status=200):

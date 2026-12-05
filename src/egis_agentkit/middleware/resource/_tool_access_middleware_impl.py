@@ -62,6 +62,7 @@ class ToolAccessMiddleware(MiddlewareBase):
         | None = None,
         skills: SkillAccess | None = None,
         authorize_tool: Callable[..., Awaitable[None]] | None = None,
+        authorize_tools: Callable[..., Awaitable[list]] | None = None,
         resolve_sandbox_path: Callable[[str], Awaitable[PurePosixPath]] | None = None,
     ):
         self.scope = scope
@@ -70,6 +71,7 @@ class ToolAccessMiddleware(MiddlewareBase):
         self.prepare_collaboration = prepare_collaboration
         self.skills = skills
         self.authorize_tool = authorize_tool
+        self.authorize_tools = authorize_tools
         self.resolve_sandbox_path = resolve_sandbox_path
 
     async def on_reply(self, agent, input_kwargs, next_handler):
@@ -85,23 +87,20 @@ class ToolAccessMiddleware(MiddlewareBase):
         invite = None
         if self.prepare_collaboration is not None:
             invite = await self.prepare_collaboration(agent, input_kwargs.get("inputs"))
-        if invite is not None and self.authorize_tool is not None:
-            try:
-                await self.authorize_tool(agent, invite)
-            except AgentKitError:
-                invite = None
         disabled = list(DYNAMIC_TOOLS)
         if invite is None and not self.may_send_team_message():
             disabled.append("TeamSay")
-        if self.authorize_tool is not None:
-            for group in agent.toolkit.tool_groups:
-                for tool in group.tools:
-                    if tool.name in disabled:
-                        continue
-                    try:
-                        await self.authorize_tool(agent, tool)
-                    except AgentKitError:
-                        disabled.append(tool.name)
+        candidates = [
+            tool for group in groups for tool in group.tools if tool.name not in disabled
+        ]
+        allowed = await self._authorized_ids(
+            agent, [invite, *candidates] if invite is not None else candidates
+        )
+        if invite is not None and id(invite) not in allowed:
+            invite = None
+            if not self.may_send_team_message():
+                disabled.append("TeamSay")
+        disabled.extend(tool.name for tool in candidates if id(tool) not in allowed)
         await agent.toolkit.remove_tool(disabled)
         if invite is not None:
             await agent.toolkit.add_tool(invite)
@@ -116,18 +115,28 @@ class ToolAccessMiddleware(MiddlewareBase):
         selected = await agent.toolkit._get_available_tools(
             agent.state.tool_context.activated_groups
         )
-        allowed = []
+        candidates = []
         for schema in input_kwargs["tools"]:
             registered = selected.get(schema.get("function", {}).get("name"))
             if registered is None or self._team_restricted(registered.tool):
                 continue
+            candidates.append((schema, registered.tool))
+        allowed = await self._authorized_ids(agent, [tool for _, tool in candidates])
+        schemas = [schema for schema, tool in candidates if id(tool) in allowed]
+        return await next_handler(**{**input_kwargs, "tools": schemas})
+
+    async def _authorized_ids(self, agent, tools):
+        if self.authorize_tools is not None:
+            return {id(tool) for tool in await self.authorize_tools(agent, tools)}
+        allowed = set()
+        for tool in tools:
             try:
                 if self.authorize_tool is not None:
-                    await self.authorize_tool(agent, registered.tool)
+                    await self.authorize_tool(agent, tool)
             except AgentKitError:
                 continue
-            allowed.append(schema)
-        return await next_handler(**{**input_kwargs, "tools": allowed})
+            allowed.add(id(tool))
+        return allowed
 
     def _team_restricted(self, tool):
         name = tool.name

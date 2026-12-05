@@ -411,26 +411,49 @@ class FunctionToolRegistry(_LocalRegistry):
             raise Forbidden("工具未在平台注册")
         return key
 
-    async def authorize_many(self, user, scope, tools):
-        """Display-time authorization reads the exact builtin asset set once."""
+    async def authorize_many(self, user, scope, tools, *, agent=None):
+        """Read the candidate assets and personal selections once per display pass."""
         selected = []
         for tool in tools:
             try:
-                key = self._tool_key(scope, None, tool)
+                key = self._tool_key(scope, agent, tool)
             except AgentKitError:
                 continue
             selected.append((key, tool))
+        if not selected:
+            return []
         assets = {
             (row["resource_id"], row["resource_version"]): row
             for row in await self.assets.get_many("tool", [key for key, _ in selected])
         }
+        optional_tools = None
+        snapshot = None
+        agent_type = getattr(scope, "definition", {}).get("agent_type")
+        if agent_type == "personal" and any(
+            self.is_optional_tool(asset) for asset in assets.values()
+        ):
+            optional_tools = await self.resources.personal.list_resources(user, "tool")
+        elif agent_type == "expert" and any(
+            self.is_agent_tool(asset) for asset in assets.values()
+        ):
+            snapshot = await self.resources._read_snapshot(
+                user, assets.values(), refresh_user=False, scope=scope
+            )
         result = []
         for key, tool in selected:
             try:
                 asset = assets.get(key)
                 if asset is None:
                     continue
-                await self._authorize_loaded(user, scope, tool, key, asset)
+                await self._authorize_loaded(
+                    user,
+                    scope,
+                    tool,
+                    key,
+                    asset,
+                    optional_tools=optional_tools,
+                    snapshot=snapshot,
+                )
             except AgentKitError:
                 continue
             result.append(tool)
@@ -445,7 +468,18 @@ class FunctionToolRegistry(_LocalRegistry):
             raise Forbidden("工具未在平台注册") from None
         return await self._authorize_loaded(user, scope, tool, key, asset, parameters)
 
-    async def _authorize_loaded(self, user, scope, tool, key, asset, parameters=None):
+    async def _authorize_loaded(
+        self,
+        user,
+        scope,
+        tool,
+        key,
+        asset,
+        parameters=None,
+        *,
+        optional_tools=None,
+        snapshot=None,
+    ):
         expected = self.catalog[key]
         exposure = (
             "team" if type(tool) is ExpertInvite else expected.payload["exposure"]
@@ -460,7 +494,9 @@ class FunctionToolRegistry(_LocalRegistry):
             if not asset["is_enabled"] or not user.is_enabled:
                 raise Forbidden("专家团消息工具已停用")
         else:
-            await self.resources._require(user, asset, scope)
+            await self.resources._require(
+                user, asset, scope, optional_tools=optional_tools, snapshot=snapshot
+            )
         if parameters is not None:
             try:
                 Draft202012Validator(tool.input_schema).validate(parameters)

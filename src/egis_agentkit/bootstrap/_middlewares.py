@@ -47,6 +47,7 @@ def build_tool_access_middleware(
     skills=None,
     *,
     authorize_tool=None,
+    authorize_tools=None,
     resolve_sandbox_path=None,
     files=None,
 ):
@@ -60,6 +61,7 @@ def build_tool_access_middleware(
         prepare_collaboration=prepare_collaboration,
         skills=skills,
         authorize_tool=authorize_tool,
+        authorize_tools=authorize_tools,
         resolve_sandbox_path=resolve_sandbox_path,
     )
 
@@ -113,6 +115,11 @@ async def build_middlewares(
         and getattr(resources, "tool_registry", None) is not None
         else None
     )
+    batch_authorizer = (
+        partial(resources.authorize_session_tools, user_id, scope, users=users)
+        if tool_authorizer is not None and hasattr(resources, "authorize_session_tools")
+        else None
+    )
     files = getattr(workspace, "egis_files", None)
     remote_files = getattr(files, "uses_nas_api", False)
 
@@ -138,6 +145,7 @@ async def build_middlewares(
             PermissionService(sessions.storage, policies),
             skills,
             authorize_tool=tool_authorizer,
+            authorize_tools=batch_authorizer,
             resolve_sandbox_path=resolve_sandbox_path if remote_files else None,
             files=getattr(file_changes, "files", None),
         ),

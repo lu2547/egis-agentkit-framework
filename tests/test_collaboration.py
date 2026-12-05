@@ -76,8 +76,9 @@ def ref(writer):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", [PermissionMode.DEFAULT, PermissionMode.BYPASS])
+@pytest.mark.parametrize("batch_display", [False, True])
 async def test_candidate_checkbox_scopes_model_invitation_to_current_user(
-    storage, tmp_path, mode
+    storage, tmp_path, mode, batch_display
 ):
     import httpx
     from agentscope.app._tool import TeamSay
@@ -127,8 +128,16 @@ async def test_candidate_checkbox_scopes_model_invitation_to_current_user(
                     alice, scope, agent, tool, parameters
                 )
 
+            single = AsyncMock(side_effect=authorize)
+
+            async def batch(agent, tools):
+                return await resources.authorize_session_tools(
+                    alice.user_id, scope, agent, tools, users=UserService(storage)
+                )
+
             middleware = build_tool_access_middleware(
-                alice, scope, agents.permissions, authorize_tool=authorize,
+                alice, scope, agents.permissions, authorize_tool=single,
+                authorize_tools=batch if batch_display else None,
             )
             message = Msg(name="user", role="user", content=[{"type": "text", "text": "准备材料"}])
 
@@ -152,6 +161,8 @@ async def test_candidate_checkbox_scopes_model_invitation_to_current_user(
                 return {tool["function"]["name"] for tool in call["tools"]}
 
             assert await model_tool_names() == {"AgentInvite"}
+            if batch_display:
+                single.assert_not_awaited()
             assert await build_team_prompt_middleware(scope).on_system_prompt(
                 agent, "base"
             ) == "base"
@@ -180,6 +191,7 @@ async def test_candidate_checkbox_scopes_model_invitation_to_current_user(
                 },
                 native_permission,
             )
+            single.assert_awaited_with(agent, invite, {"target": target, "prompt": "请整理材料"})
             assert decision.behavior == PermissionBehavior.ALLOW
             result = await invite(target=target, prompt="请整理材料")
             assert result.state == "success"
