@@ -67,12 +67,7 @@ def build_tool_access_middleware(
 
 
 def build_team_prompt_middleware(scope):
-    fixed_members, invited_member, invited_members = team_prompt_arguments(scope)
-    return TeamPromptMiddleware(
-        fixed_members=fixed_members,
-        invited_member=invited_member,
-        invited_members=invited_members,
-    )
+    return TeamPromptMiddleware(**team_prompt_arguments(scope))
 
 
 async def build_middlewares(

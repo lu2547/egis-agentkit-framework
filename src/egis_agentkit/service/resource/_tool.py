@@ -89,7 +89,7 @@ class FunctionToolRegistry(_LocalRegistry):
             self._native(cls, "toolkit")
         for cls in (SubmitHandover, SubmitVerdict, ScheduleList, ScheduleView):
             self._native(cls, "toolkit")
-        self._native(KnowledgeBaseSearch, "optional", version="1.1.0")
+        self._native(KnowledgeBaseSearch, "optional", version="1.2.0")
         self._native(InternetSearch, "optional")
         for cls in SCHEDULE_TOOLS:
             self._native(
@@ -286,14 +286,18 @@ class FunctionToolRegistry(_LocalRegistry):
     async def seed(self):
         async with self.resources.storage.definition_write() as write:
             await write.assets.lock_resources("tool", [rid for rid, _ in self.catalog])
+            previous_search = (KnowledgeBaseSearch.name, "1.1.0")
             existing = {
                 (row["resource_id"], row["resource_version"]): row
-                for row in await write.assets.get_many("tool", self.catalog)
+                for row in await write.assets.get_many("tool", [*self.catalog, previous_search])
             }
             missing, enable = [], []
             for key, asset in self.catalog.items():
                 row = existing.get(key)
                 if row is None:
+                    # A description upgrade must respect the admin's existing opt-out.
+                    if key == self.native[KnowledgeBaseSearch] and previous_search in existing:
+                        asset = asset.model_copy(update={"is_enabled": existing[previous_search]["is_enabled"]})
                     missing.append(asset)
                 elif row["checksum_sha256"] != asset.checksum_sha256:
                     raise Conflict(

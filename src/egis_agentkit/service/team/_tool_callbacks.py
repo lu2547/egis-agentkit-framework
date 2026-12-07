@@ -5,6 +5,8 @@
 - team_prompt_arguments 从已校验的固定成员及临时成员构建提示词参数。
 """
 
+from agentscope.app._tool._agent_invite import _display_name
+
 from egis_agentkit.core.agent._invite_tool import ExpertInvite
 from egis_agentkit.service._user import UserService
 from egis_agentkit.service.team._candidates import ExpertCandidates
@@ -41,15 +43,19 @@ def tool_access_callbacks(user, scope, permissions, *, files=None):
         if not collaboration_allowed(scope.session_record, scope.root_definition):
             return None
         catalog = ExpertCandidates(permissions)
-        joined = {
-            (member["definition_id"], member["resource_view_type"])
-            for member in collaborators(scope.binding)
-            if member["status"] == "joined"
-        }
+
+        def joined_targets():
+            return {
+                f"{member['definition_id']}:{member['resource_view_type']}"
+                for member in collaborators(scope.binding)
+                if member["status"] == "joined"
+            }
+
+        joined = joined_targets()
         candidates = [
             expert
             for expert in await catalog.resolve(user)
-            if (expert["id"], expert["resource_view_type"]) not in joined
+            if f"{expert['id']}:{expert['resource_view_type']}" not in joined
         ]
         if not candidates:
             return None
@@ -76,7 +82,7 @@ def tool_access_callbacks(user, scope, permissions, *, files=None):
                 permissions,
             )
 
-        return ExpertInvite(candidates, invite)
+        return ExpertInvite(candidates, invite, joined_targets=joined_targets)
 
     def may_send_team_message():
         return team_say_allowed(scope.session_record, scope.binding)
@@ -84,25 +90,42 @@ def tool_access_callbacks(user, scope, permissions, *, files=None):
     return validate_access, may_send_team_message, prepare_collaboration
 
 
+def _roster_entry(definition, handle):
+    display_name = definition["agent_display_name"]
+    name = f"`{handle}`"
+    if display_name != handle:
+        name += f"（{display_name}）"
+    description = " ".join((definition["payload"].get("description") or "").split())
+    if len(description) > 160:
+        description = description[:159] + "…"
+    return f"- {name}：{description}" if description else f"- {name}"
+
+
 def team_prompt_arguments(scope):
-    """从定义记录取得固定成员和临时协作成员名称。"""
+    """从当前已授权的定义读取成员简介，并保留原生 TeamSay 收件人名称。"""
 
     def invited_members():
-        members = collaborators(scope.binding)
-        if not members:
-            return None
-        return [
-            scope.collaborator_definitions[member["native_agent_id"]]["agent_name"]
-            + "@"
-            + member["native_agent_id"][:8]
-            for member in members
-            if member["status"] == "joined"
-        ]
+        entries = []
+        for member in collaborators(scope.binding):
+            if member["status"] == "joined":
+                native_id = member["native_agent_id"]
+                definition = scope.collaborator_definitions[native_id]
+                handle = _display_name(definition["agent_name"], native_id)
+                entries.append(_roster_entry(definition, handle))
+        return entries or None
 
-    fixed_members = (
-        [definition["agent_name"] for definition in scope.member_definitions.values()]
-        if scope.binding.get("is_team")
-        else None
-    )
-    invited_member = bool(scope.binding.get("collaboration_parent_session_id"))
-    return fixed_members, invited_member, invited_members
+    fixed_team = scope.binding.get("is_team")
+    fixed_member = bool(fixed_team and scope.definition["agent_type"] != "orchestrator")
+    fixed_members = None
+    if fixed_team and not fixed_member:
+        fixed_members = [
+            _roster_entry(definition, definition["agent_name"])
+            for definition in scope.member_definitions.values()
+            if definition["agent_type"] != "orchestrator"
+        ]
+    return {
+        "fixed_members": fixed_members,
+        "fixed_member": fixed_member,
+        "invited_member": bool(scope.binding.get("collaboration_parent_session_id")),
+        "invited_members": invited_members,
+    }

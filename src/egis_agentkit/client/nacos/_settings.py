@@ -406,7 +406,7 @@ class SandboxWorkspaceConfig(ConfigModel):
     gateway_port: Annotated[int, Field(strict=True, ge=1, le=65535)] = 5600
     gateway_tmp_dir: NonEmptyString = "/dev/shm"
     gateway_home: NonEmptyString = "/root/.agentscope"
-    instructions: str = "当前执行环境为企业沙箱，工作根目录：{workdir}。"
+    instructions: str = "企业沙箱挂载根目录：{workdir}。"
     bootstrap_commands: list[str] = Field(
         default_factory=lambda: [
             "apt-get update -qq && apt-get install -y --no-install-recommends curl ca-certificates ripgrep bubblewrap && update-ca-certificates && rm -rf /var/lib/apt/lists/*",
@@ -435,6 +435,13 @@ class SandboxWorkspaceConfig(ConfigModel):
         if self.renew_interval_seconds >= self.timeout_seconds:
             raise ValueError("沙箱续期间隔必须小于实例有效期")
         return self
+
+    @field_validator("instructions")
+    @classmethod
+    def clarify_legacy_mount_hint(cls, value):
+        if value == "当前执行环境为企业沙箱，工作根目录：{workdir}。":
+            return cls.model_fields["instructions"].default
+        return value
 
     @field_validator("gateway_home", "gateway_tmp_dir")
     @classmethod

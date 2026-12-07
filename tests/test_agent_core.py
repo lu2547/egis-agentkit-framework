@@ -111,6 +111,10 @@ def test_personal_agent_assembly_uses_current_preferences_without_changing_defin
         previous_definition,
         preferences={"agent_md": "规范", "soul_md": "个人助理", "user_md": ""},
     )
-    assert record.data.system_prompt == "规范\n\n个人助理"
+    assert record.data.system_prompt == (
+        "你是用户的工作助理。\n\n"
+        "## 用户指定的助理角色\n规范\n\n"
+        "## 助理风格\n个人助理"
+    )
     assert previous_definition["payload"]["system_prompt"] == "已存储的定义提示"
-    assert definition["payload"]["system_prompt"] == ""
+    assert definition["payload"]["system_prompt"] == "你是用户的工作助理。"

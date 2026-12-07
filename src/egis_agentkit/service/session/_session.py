@@ -236,7 +236,7 @@ class SessionService:
             personal = definition["agent_type"] == "personal"
             builder = PersonalDefinition if personal else AgentDefinitionBase
             preferences = (
-                await self.personal.get_preferences(user) if personal else None
+                await self.personal.get_runtime_preferences(user) if personal else None
             )
             native = builder.build_agent(
                 user.user_id,

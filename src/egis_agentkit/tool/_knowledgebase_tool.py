@@ -1,4 +1,4 @@
-"""通过知识库的 hybrid SSE 接口检索文档和 Wiki。"""
+"""通过统一的知识搜索 SSE 接口获取检索答案和来源。"""
 
 import asyncio
 import json
@@ -13,7 +13,7 @@ from pydantic import SecretStr
 
 from egis_agentkit.client.nacos._settings import KnowledgeBaseToolConfig
 
-_SOURCES = {"doc": "文档", "wiki": "Wiki"}
+_SOURCES = {"doc": "文档", "wiki": "Wiki", "web": "网页"}
 _ERRORS = {
     "SERVICE_UNAVAILABLE": "知识库检索服务暂不可用。",
     "INVALID_KB_IDS": "知识库范围无效或不可访问。",
@@ -60,10 +60,10 @@ def _final_result(results: dict[str, dict]) -> ToolChunk:
         for item in items:
             if not isinstance(item, dict):
                 raise ValueError("Invalid knowledge base item")
-            title = item.get("doc") or item.get("kb") or label
+            title = item.get("title") or item.get("doc") or item.get("kb") or label
             if not isinstance(title, str):
                 raise ValueError("Invalid knowledge base title")
-            snippet = item.get("full") or item.get("match") or ""
+            snippet = item.get("full") or item.get("match") or item.get("snippet") or ""
             if not isinstance(snippet, str):
                 raise ValueError("Invalid knowledge base snippet")
             snippet = snippet[:1200]
@@ -79,6 +79,7 @@ def _final_result(results: dict[str, dict]) -> ToolChunk:
                     "ver",
                     "cpath",
                     "chunk",
+                    "url",
                 )
                 if isinstance(value := item.get(key), str) and value
             }
@@ -92,13 +93,14 @@ def _final_result(results: dict[str, dict]) -> ToolChunk:
                 }
             )
     if references:
-        sections.append(
-            "参考来源\n"
-            + "\n".join(
-                f"[{ref['index']}] {ref['title']}\n{ref['snippet']}"
-                for ref in references
-            )
-        )
+        lines = ["参考来源"]
+        for ref in references:
+            lines.append(f"[{ref['index']}] {ref['title']}")
+            if ref.get("url"):
+                lines.append(ref["url"])
+            if ref["snippet"]:
+                lines.append(ref["snippet"])
+        sections.append("\n".join(lines))
     if not sections:
         return _failure("知识库检索没有返回可用结果。")
     return ToolChunk(
@@ -114,7 +116,7 @@ def _failure(message: str) -> ToolChunk:
 
 class KnowledgeBaseSearch(ToolBase):
     name = "KnowledgeBaseSearch"
-    description = "检索知识库中的文档和 Wiki，返回检索答案和参考来源。"
+    description = "搜索互联网和知识库，返回与问题相关的信息及参考来源。"
     is_concurrency_safe = True
     is_read_only = True
     input_schema = {

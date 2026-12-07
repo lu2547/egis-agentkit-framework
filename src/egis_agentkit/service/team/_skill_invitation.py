@@ -141,7 +141,6 @@ async def stage_skill_invitation(user, scope, state, inputs, permissions, files)
                 "用户明确要求安装当前项目上传区中的技能包。"
                 "请用 InstallSkillPackage 工具校验并安装，不要运行包中的脚本。"
                 f"工具参数 path 为 {json.dumps(path, ensure_ascii=False)}。"
-                "安装结果请通过 TeamSay 向个人助理汇报。"
             ),
         }
     )

@@ -17,6 +17,12 @@ from egis_agentkit.storage.model import AgentDefinition, User
 
 from ._definition_base import AgentDefinitionBase
 
+PERSONAL_ROLE = "你是用户的工作助理。"
+DOCUMENT_TITLES = {
+    "agent_md": "用户指定的助理角色",
+    "soul_md": "助理风格",
+    "user_md": "用户背景与偏好",
+}
 DOCUMENT_FILES = {"agent_md": "agent.md", "soul_md": "soul.md", "user_md": "user.md"}
 
 
@@ -45,9 +51,12 @@ class PersonalDefinition(AgentDefinitionBase[User]):
             record_id=record_id,
             record=record,
         )
-        record.data.system_prompt = "\n\n".join(
-            document for document in (preferences or {}).values() if document
-        )
+        sections = [PERSONAL_ROLE]
+        for key, title in DOCUMENT_TITLES.items():
+            body = (preferences or {}).get(key, "")
+            if body.strip():
+                sections.append(f"## {title}\n{body}")
+        record.data.system_prompt = "\n\n".join(sections)
         return record
 
     def build_definition(
@@ -60,5 +69,9 @@ class PersonalDefinition(AgentDefinitionBase[User]):
             agent_type=self.agent_type,
             agent_name="personal",
             agent_display_name="个人助理",
-            payload={"description": "你的工作助理", "avatar": "spark", "system_prompt": ""},
+            payload={
+                "description": "你的工作助理",
+                "avatar": "spark",
+                "system_prompt": PERSONAL_ROLE,
+            },
         )

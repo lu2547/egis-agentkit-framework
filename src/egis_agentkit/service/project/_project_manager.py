@@ -23,6 +23,23 @@ from egis_agentkit.storage.project._files import ProjectFileStorage
 logger = logging.getLogger(__name__)
 
 
+def _turn_has_file_references(agent) -> bool:
+    """聊天框已在用户消息中提供附件或项目文件的位置。"""
+    if agent is None:
+        return False
+    user_message = next(
+        (m for m in reversed(agent.state.context) if m.role == "user"), None
+    )
+    if user_message is None:
+        return False
+    return (
+        user_message.has_content_blocks("data")
+        or bool(user_message.metadata.get("project_file_references"))
+        or bool(user_message.metadata.get("preview_references"))
+        or "\n\n已上传的项目资料（工作空间根目录）：\n- " in user_message.get_text_content()
+    )
+
+
 async def purge_session_bus(bus, session_ids):
     """批量清理原生会话总线数据，普通原生总线保留公共操作回退。"""
     session_ids = (
@@ -211,10 +228,12 @@ class ProjectManager:
             await purge_session_bus(bus, [row.id for row in rows])
 
     async def on_system_prompt(self, scope, files, agent, current_prompt):
-        """取得项目输入清单，再由 Core Project 组织本轮项目上下文。"""
-        paths = await asyncio.to_thread(
-            files.context_inputs, scope.user_id, scope.project_id
-        )
+        """用户已引用文件时直接使用消息中的路径，否则附上有界的项目输入清单。"""
+        paths = []
+        if not _turn_has_file_references(agent):
+            paths = await asyncio.to_thread(
+                files.context_inputs, scope.user_id, scope.project_id
+            )
         return self.project.build_context(
             scope.workdir,
             scope.artifacts_dir,

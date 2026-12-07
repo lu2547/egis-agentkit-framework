@@ -5,11 +5,11 @@ from copy import deepcopy
 from agentscope.app._tool import TeamSay
 
 
+TEAM_SAY_DESCRIPTION = "向团队成员发送协作消息。"
+
+
 class WorkerTeamSay(TeamSay):
-    description = (
-        "完成任务时调用此工具向组长汇报。省略 to 或传 null 即发送给组长。"
-        "需要和另一位成员协作时，在 to 中指定该成员的名称。"
-    )
+    description = TEAM_SAY_DESCRIPTION
     input_schema = deepcopy(TeamSay.input_schema)
     input_schema["properties"]["to"]["description"] = (
         "收件人的团队成员名称。省略或传 null 时仅发送给组长。"

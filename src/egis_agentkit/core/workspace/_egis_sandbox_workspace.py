@@ -253,6 +253,11 @@ class EgisSandboxWorkspace(SandboxedWorkspaceBase):
                 tool = Read(
                     backend=backend, middlewares=[self._read_guard_factory(backend)]
                 )
+                # 保留原生 Read 按模型能力生成的图片和 PDF 说明。
+                tool._DESCRIPTION_HEAD = (
+                    "按绝对路径读取已授权文件。文本支持按行读取，可用 offset 和 limit 分页。"
+                    "Office 文件、压缩包等二进制格式超出此工具的解析范围。"
+                )
             result.append(tool)
         return result
 

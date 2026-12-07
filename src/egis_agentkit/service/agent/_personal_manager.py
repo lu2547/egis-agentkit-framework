@@ -10,7 +10,6 @@
 from __future__ import annotations
 
 import asyncio
-from importlib.resources import files as package_files
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +23,8 @@ from egis_agentkit.errors import Conflict, Forbidden
 from egis_agentkit.storage import AgentKitStorage
 from egis_agentkit.storage._files import FileStorage
 from egis_agentkit.storage.model import User
+
+from ._personal_documents import preference_body, read_template
 
 
 class PersonalManager:
@@ -61,26 +62,40 @@ class PersonalManager:
             raise RuntimeError("个人助理文档存储未装配")
         return self.files
 
-    async def get_preferences(self, user: User) -> dict[str, str]:
-        """安全读取当前用户文件，使用模板补齐缺失文件并保留明确的空内容。"""
-        files = self._get_document_storage()
-        current = await asyncio.to_thread(
-            files.read_user_texts,
+    async def _read_saved_documents(
+        self, user: User, settings: PersonalDocumentsConfig
+    ) -> dict[str, str]:
+        return await asyncio.to_thread(
+            self._get_document_storage().read_user_texts,
             user.user_id,
             "preferences",
             DOCUMENT_FILES.values(),
-            max_bytes=self._get_document_settings().max_bytes,
+            max_bytes=settings.max_bytes,
         )
-        templates = package_files("egis_agentkit.core.agent").joinpath("templates")
-        names = self._get_document_settings().templates
+
+    async def get_preferences(self, user: User) -> dict[str, str]:
+        """返回可编辑原文；仅缺失的文档使用配置的模板。"""
+        settings = self._get_document_settings()
+        current = await self._read_saved_documents(user, settings)
         return {
             key: current[filename]
             if filename in current
-            else templates.joinpath(getattr(names, key.removesuffix("_md"))).read_text(
-                encoding="utf-8"
-            )
+            else read_template(getattr(settings.templates, key.removesuffix("_md")))
             for key, filename in DOCUMENT_FILES.items()
         }
+
+    async def get_runtime_preferences(self, user: User) -> dict[str, str]:
+        """只返回用户已保存且含实际设置的文档正文。"""
+        settings = self._get_document_settings()
+        current = await self._read_saved_documents(user, settings)
+        result = {}
+        for key, filename in DOCUMENT_FILES.items():
+            if filename in current:
+                name = getattr(settings.templates, key.removesuffix("_md"))
+                body = preference_body(current[filename], filename, name)
+                if body.strip():
+                    result[key] = body
+        return result
 
     async def save_preferences(
         self, user: User, documents: dict[str, str]

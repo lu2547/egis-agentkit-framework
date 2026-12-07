@@ -140,7 +140,7 @@ class SessionPreparationService:
             collaborator_definitions=invited,
             member_definitions=members,
             configuration=configuration,
-            preferences=await self.personal.get_preferences(user)
+            preferences=await self.personal.get_runtime_preferences(user)
             if definition["agent_type"] == "personal"
             else None,
         )
