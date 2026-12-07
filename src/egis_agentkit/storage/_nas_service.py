@@ -151,7 +151,13 @@ def _validate_arguments(snapshot, scope, operation, arguments):
         )
         if operation == "publish":
             files = arguments.get("files")
-            if not isinstance(files, dict) or any(
+            if "archive" in arguments:
+                archive = arguments["archive"]
+                if not isinstance(archive, bytes) or "files" in arguments:
+                    raise InvalidRequest("无效的技能发布包")
+                if len(archive) > snapshot.skill.archive.max_bytes:
+                    raise Conflict("技能发布包超过上传大小限制")
+            elif not isinstance(files, dict) or any(
                 not isinstance(name, str) or not isinstance(content, bytes)
                 for name, content in files.items()
             ):

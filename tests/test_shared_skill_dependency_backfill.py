@@ -7,6 +7,7 @@ import pytest
 from sqlalchemy import event, select
 from test_domain import expert, identities
 
+from egis_agentkit.core.skill._archive import read_archive_files
 from egis_agentkit.errors import AgentKitError
 from egis_agentkit.service.access._share import ShareService
 from egis_agentkit.service.agent._agent_manager import AgentManager
@@ -148,13 +149,12 @@ async def test_backfill_includes_historical_approved_private_dependencies_withou
     ]
     assert await backfill_shared_skills(resources, apply=True) == preview
     assert await backfill_shared_skills(resources, apply=True) == preview
-    assert (
-        tmp_path / "common/skills/old-report/1.0.0/SKILL.md"
-    ).read_text() == "# old-report"
-    assert (
-        tmp_path / "common/skills/new-report/1.0.0/SKILL.md"
-    ).read_text() == "# new-report"
-    assert not (tmp_path / "common/skills/old-report/2.0.0").exists()
+    for name in ("old-report", "new-report"):
+        package = tmp_path / f"common/skills/{name}/.1.0.0.bundle/skill.zip"
+        assert (
+            read_archive_files(package.read_bytes())["SKILL.md"].decode() == f"# {name}"
+        )
+    assert not (tmp_path / "common/skills/old-report/.2.0.0.bundle").exists()
     assert not (tmp_path / "common/skills/unapproved").exists()
     assert {
         table.name: await rows(storage, table)

@@ -51,7 +51,7 @@ async def test_approved_definition_publishes_private_skill_dependency(storage, t
     )
     await shares.decide(admin, review["review_id"], True, "approved")
     common = tmp_path / "common/skills/report/1.0.0"
-    assert (common / "SKILL.md").is_file()
+    assert (common.parent / ".1.0.0.bundle/skill.zip").is_file()
     shutil.rmtree(tmp_path / "user/alice/skills")
     decision = await PermissionService(storage).require(bob, kind, definition["id"], "shared")
     root = await storage.definitions.get_definition_view(
@@ -65,6 +65,7 @@ async def test_approved_definition_publishes_private_skill_dependency(storage, t
     )
     skill = await resources.materialize_skill(bob, "report", "1.0.0", authorization_scope=scope)
     assert Path(skill.dir) == common
+    assert (common / "SKILL.md").is_file()
     asset = await storage.assets.get("skill", "report", "1.0.0")
     assert asset["owner_id"] == "alice" and asset["shared_version"] is None
 
@@ -132,9 +133,9 @@ async def test_definition_update_publishes_new_dependency_before_switching_share
         await shares.decide(admin, pending["review_id"], True, "approved")
     permissions = PermissionService(storage)
     assert (await permissions.require(bob, "agent", definition["id"], "shared")).resource_version == definition["resource_version"]
-    assert not (tmp_path / "common/skills/report/2.0.0").exists()
+    assert not (tmp_path / "common/skills/report/.2.0.0.bundle").exists()
     shares._publish_skill = resources.publish_shared_skill
     await shares.decide(admin, pending["review_id"], True, "retried")
     assert (await permissions.require(bob, "agent", definition["id"], "shared")).resource_version == updated["resource_version"]
-    assert (tmp_path / "common/skills/report/2.0.0/SKILL.md").is_file()
-    assert (tmp_path / "common/skills/report/1.0.0/SKILL.md").is_file()
+    assert (tmp_path / "common/skills/report/.2.0.0.bundle/skill.zip").is_file()
+    assert (tmp_path / "common/skills/report/.1.0.0.bundle/skill.zip").is_file()

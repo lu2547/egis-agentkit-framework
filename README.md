@@ -61,7 +61,7 @@ Agent 当前实现见 [Agent 管理与定义](./docs/Agent管理与定义.md)，
 
 审批流程记录使用 `ak_approve`，已生效的资源授权使用 `ak_resource_permission`，两者分别记录审批过程和最终使用权限。
 
-系统技能正式文件保存在 `{workspaceRoot}/common/skills/{skill_id}/{version}/`，个人技能保存在 `{workspaceRoot}/user/{owner_id}/skills/{skill_id}/{version}/`。私人技能获准共享后仍从原作者目录加载。数据库记录资源版本、内容摘要、实际上传人和使用授权。运行时按获准使用的版本加载，下载时从正式文件生成 ZIP。
+系统技能正式文件保存在 `{workspaceRoot}/common/skills/{skill_id}/{version}/`，个人技能保存在 `{workspaceRoot}/user/{owner_id}/skills/{skill_id}/{version}/`。个人版本保留上传的原 ZIP，在线编辑生成的新版本在保存时打包。批准共享时，文件服务把版本包复制到 `{workspaceRoot}/common/skills/{skill_id}/.{version}.bundle/skill.zip`。首次读取共享版本时，文件服务将其展开到同级的 `{version}/` 目录。只有目录的旧版本在首次发布时补包。数据库记录资源版本、内容摘要、实际上传人和使用授权。运行时按获准使用的版本加载，下载时从正式文件生成 ZIP。
 
 普通用户和管理员使用 `POST /manager/skills/imports` 提交 ZIP。外部系统使用管理员签发的虚拟用户 Bearer 凭证，通过 `POST /integrations/skills/imports` 提交 ZIP，可先用同一路径的 GET 验证凭证。系统技能通过导入审核后发布，实际上传人和审核人分别记录。上传 ZIP 暂存在 Nacos 的 `agentkit.skill.storage.root` 下，任务成功或审核拒绝后删除。
 

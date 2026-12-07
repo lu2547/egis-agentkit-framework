@@ -21,9 +21,13 @@ class LocalSkillRegistry(_LocalRegistry):
         """读取技能的所有者版本和稳定归属。"""
         return await self.assets.find_asset(self.kind, skill_id)
 
-    async def publish_files(self, asset, files, *, max_bytes):
-        await asyncio.to_thread(
-            self.versions.publish, asset, files, max_bytes=max_bytes
+    async def publish_files(self, asset, files, *, max_bytes, archive=None):
+        return await asyncio.to_thread(
+            self.versions.publish,
+            asset,
+            files if archive is None else None,
+            max_bytes=max_bytes,
+            archive=archive,
         )
 
     async def read(self, asset, *, max_bytes):

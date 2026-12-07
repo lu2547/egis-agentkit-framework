@@ -1535,6 +1535,7 @@ class ResourceService:
         data,
         *,
         files=None,
+        archive=None,
         import_job_id=None,
         progress=None,
         archive_limits=None,
@@ -1646,13 +1647,18 @@ class ResourceService:
                     payload=metadata,
                     checksum_sha256=digest,
                 )
+                package = await registry.publish_files(
+                    model.model_dump(),
+                    files,
+                    max_bytes=limits.expanded_bytes_limit,
+                    archive=archive if owner_type == "user" else None,
+                )
+                if package:
+                    model.payload["publication_package"] = package
                 model = await registry.register(model, actor=uploader_id)
                 asset = model.model_dump()
                 await GrantService(write).record_owner(
                     kind, rid, asset, actor=user.user_id
-                )
-                await registry.publish_files(
-                    asset, files, max_bytes=limits.expanded_bytes_limit
                 )
         return await self._view(user, asset)
 
@@ -1748,6 +1754,7 @@ class ResourceService:
         )
         kwargs = {
             "files": files,
+            "archive": archive,
             "archive_limits": limits,
             "uploader_id": uploader_id,
             "uploader_type": uploader_type,

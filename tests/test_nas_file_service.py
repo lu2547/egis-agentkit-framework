@@ -11,7 +11,10 @@ import yaml
 
 from egis_agentkit.client.nacos import load_agentkit_config
 from egis_agentkit.client.nas_files import decode_wire, encode_wire
-from egis_agentkit.core.skill._archive import calculate_files_digest
+from egis_agentkit.core.skill._archive import (
+    build_skill_archive,
+    calculate_files_digest,
+)
 from egis_agentkit.errors import UploadNameConflict
 from egis_agentkit.storage._files import FileStorage
 from egis_agentkit.storage.project._files import ProjectFileStorage
@@ -301,8 +304,14 @@ async def test_shared_skill_publication_round_trips_through_nas(loopback_config,
                  owner_id="alice", checksum_sha256=calculate_files_digest(files))
 
     def publish_and_read():
-        versions.publish(asset, files, max_bytes=1024)
+        package = build_skill_archive(files, "original")
+        info = versions.publish(asset, archive=package, max_bytes=1024)
+        assert info["sha256"] == sha256(package).hexdigest()
+        asset["payload"] = {"publication_package": info}
         versions.publish_shared(asset, max_bytes=1024)
+        common = tmp_path / "common/skills/shared-skill"
+        assert (common / ".1.0.0.bundle/skill.zip").read_bytes() == package
+        assert not (common / "1.0.0").exists()
         directory, stored, _ = versions.read({**asset, "storage_scope": "shared"}, max_bytes=1024)
         assert directory == tmp_path / "common/skills/shared-skill/1.0.0"
         assert stored == files

@@ -23,10 +23,15 @@ def read_archive_files(
     )
     if len(archive) > limits.max_bytes:
         raise BadRequest("Skill archive exceeds upload limit")
+    return unpack_skill_archive(archive, limits.expanded_bytes_limit)
+
+
+def unpack_skill_archive(archive: bytes, max_expanded_bytes: int) -> dict[str, bytes]:
+    """Decode a ZIP whose transport length has already been bounded."""
     try:
         with zipfile.ZipFile(io.BytesIO(archive)) as z:
             entries = z.infolist()
-            if sum(e.file_size for e in entries) > limits.expanded_bytes_limit:
+            if sum(e.file_size for e in entries) > max_expanded_bytes:
                 raise BadRequest("Expanded Skill archive exceeds limit")
             files = {}
             for entry in entries:

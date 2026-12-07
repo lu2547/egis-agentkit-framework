@@ -38,7 +38,10 @@ async def test_published_files_are_canonical_for_download_and_runtime(
     assert (
         destination / "references/checklist.md"
     ).read_text() == "Actual attached content"
-    assert not list(root.rglob("*.zip"))
+    if owner_type == "user":
+        assert (destination.parent / ".1.0.0.bundle/skill.zip").read_bytes() == uploaded
+    else:
+        assert not list(root.rglob("*.zip"))
     asset = await storage.assets.get("skill", "report", "1.0.0")
     assert not any(key.startswith("archive_") for key in asset["payload"])
     if owner_type == "system":
@@ -124,4 +127,6 @@ async def test_competing_publications_leave_one_complete_skill_version(storage, 
     assert read_archive_files(contents) == read_archive_files(
         archive(name=saved["payload"]["display_name"])
     )
-    assert list(version.parent.iterdir()) == [version]
+    package = version.parent / ".1.0.0.bundle"
+    assert set(version.parent.iterdir()) == {version, package}
+    assert read_archive_files((package / "skill.zip").read_bytes()) == read_archive_files(contents)
