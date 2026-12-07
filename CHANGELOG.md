@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.6 — 2026-12-07
+
+- 个人 Skill 保留上传的原 ZIP，在线编辑的版本在保存时打包。批准共享时只复制一个版本包，避免逐文件读写。
+- 共享版本首次读取时展开，随后复用已展开的目录。只有目录的旧版本在首次发布时自动补包。
+- PPT Master 的 13,055 个文件在本机测试中，三次发布耗时的中位数从 4.65 秒降至 21 毫秒。首次读取并展开公共版本耗时约 4.3 秒。
+
+使用 HTTP NAS 的环境应先升级文件服务，再升级 API 与 Worker。[升级与回退说明](https://github.com/lu2547/egis-agentkit-framework/blob/1.0.6/scripts/releases/1.0.6/README.md)
+
 ## 1.0.5 — 2026-12-07
 
 - 修复定时任务在 `dont_ask` 模式下误拒绝 Python 和 Shell 重定向的问题。试跑、到期执行和有状态续跑共用项目下的 `.work/schedules/` 与 `artifacts/schedules/` 两个可写目录，其余项目文件只读。
