@@ -28,7 +28,7 @@ from uuid import uuid4
 
 from agentscope.message import Base64Source, DataBlock, URLSource
 from agentscope.skill import Skill
-from agentscope.tool import Bash, Glob, Read
+from agentscope.tool import Bash, Edit, Glob, Read, Write
 from agentscope.workspace._gateway_client import GatewayMCPClient
 from agentscope.workspace._sandboxed_base import SandboxedWorkspaceBase
 from agentscope.workspace._utils import _GATEWAY_BASE_REQUIREMENTS, UV_VERSION
@@ -47,9 +47,10 @@ from egis_agentkit.errors import Conflict, Forbidden
 from egis_agentkit.storage.project._files import ProjectFileStorage
 from egis_agentkit.storage.skill._version import SkillVersionStorage
 from egis_agentkit.tool._glob import WorkspaceGlob
+from egis_agentkit.tool._scheduled_bash import ScheduledBash
 
 from ._checks._egis_sandbox_checks import _EgisSandboxChecks
-from ._egis_sandbox_backend import EgisSandboxBackend
+from ._egis_sandbox_backend import EgisSandboxBackend, ScheduledFileBackend
 from ._identity import sandbox_binding_for, workspace_id_for
 
 
@@ -70,6 +71,7 @@ class EgisSandboxWorkspace(SandboxedWorkspaceBase):
         probe: WorkspaceProbeConfig | None = None,
         session_id: str = "",
         runtime_binding_id: str | None = None,
+        scheduled: bool = False,
         read_guard_factory=None,
         mcp_client_factory=GatewayMCPClient,
         workspace_id: str | None = None,
@@ -85,8 +87,9 @@ class EgisSandboxWorkspace(SandboxedWorkspaceBase):
         self.egis_mcp_clients = {}
         self.egis_mcp_reconcile = asyncio.Lock()
 
+        self.scheduled = scheduled
         self.runtime_binding_id = runtime_binding_id or sandbox_binding_for(
-            user_id, project_id, agent_id, session_id
+            user_id, project_id, agent_id, session_id, scheduled=scheduled
         )
         logical_id = workspace_id_for(user_id)
         if workspace_id is not None and workspace_id != logical_id:
@@ -122,11 +125,17 @@ class EgisSandboxWorkspace(SandboxedWorkspaceBase):
         runtime = PurePosixPath(self.workdir)
         binding = self.runtime_binding_id
         project = self.egis_files.project_root(self.egis_user_id, self.egis_project_id)
+        work = self.egis_files.area_root(
+            self.egis_user_id, self.egis_project_id, "work", scheduled=self.scheduled
+        )
+        artifacts = self.egis_files.area_root(self.egis_user_id, self.egis_project_id, "artifacts", scheduled=self.scheduled)
         return [
             # 运行资源仍按绑定隔离，但实际文件均落在该用户的 NAS 目录下。
             SandboxMount(
                 "user-skills",
-                str(self.egis_files.user_skill_runtime_root(self.egis_user_id, binding)),
+                str(
+                    self.egis_files.user_skill_runtime_root(self.egis_user_id, binding)
+                ),
                 str(runtime / "skills"),
             ),
             # NAS 按约定使用单数 session，沙箱内复用 SDK 的 sessions 路径。
@@ -139,15 +148,13 @@ class EgisSandboxWorkspace(SandboxedWorkspaceBase):
                 "project-inputs",
                 str(project),
                 str(project),
-                self.settings.inputs_read_only,
+                self.scheduled or self.settings.inputs_read_only,
             ),
-            SandboxMount(
-                "project-work", str(project / ".work"), str(project / ".work")
-            ),
+            SandboxMount("project-work", str(work), str(work)),
             SandboxMount(
                 "project-artifacts",
-                str(project / "artifacts"),
-                str(project / "artifacts"),
+                str(artifacts),
+                str(artifacts),
             ),
         ]
 
@@ -218,14 +225,26 @@ class EgisSandboxWorkspace(SandboxedWorkspaceBase):
         result = []
         for tool in tools:
             if tool.name == "Bash":
-                tool = Bash(
-                    cwd=str(
-                        self.egis_files.area_root(
-                            self.egis_user_id, self.egis_project_id, "work"
-                        )
-                    ),
-                    backend=backend,
+                files, uid, pid = (
+                    self.egis_files,
+                    self.egis_user_id,
+                    self.egis_project_id,
                 )
+                work = files.area_root(uid, pid, "work", scheduled=self.scheduled)
+                if self.scheduled:
+                    tool = ScheduledBash(
+                        backend=backend,
+                        project=files.project_root(uid, pid),
+                        work=work,
+                        artifacts=files.area_root(
+                            uid, pid, "artifacts", scheduled=True
+                        ),
+                        skills=PurePosixPath(self.workdir) / "skills",
+                    )
+                else:
+                    tool = Bash(cwd=str(work), backend=backend)
+            elif self.scheduled and type(tool) in (Write, Edit):
+                tool = type(tool)(backend=ScheduledFileBackend(self))
             elif type(tool) is Glob:
                 tool = WorkspaceGlob(
                     backend=backend, glob_helper_path=self._glob_helper_path
@@ -382,6 +401,7 @@ class EgisSandboxWorkspace(SandboxedWorkspaceBase):
             self.egis_files.initialize_project,
             self.egis_user_id,
             self.egis_project_id,
+            scheduled=self.scheduled,
         )
         # 2. 查找实例不代表可以接入，必须逐项检查执行绑定和挂载身份。
         existing = await self.client.find_instance(self.runtime_binding_id)
@@ -420,7 +440,7 @@ class EgisSandboxWorkspace(SandboxedWorkspaceBase):
             return block
 
         work = self.egis_files.area_root(
-            self.egis_user_id, self.egis_project_id, "work"
+            self.egis_user_id, self.egis_project_id, "work", scheduled=self.scheduled
         )
         digest = hashlib.sha256(block.source.data.encode()).hexdigest()
         suffix = mimetypes.guess_extension(block.source.media_type) or ".bin"

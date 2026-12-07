@@ -161,7 +161,7 @@ class ToolAccessMiddleware(MiddlewareBase):
         roots = [self.scope.workdir, self.scope.artifacts_dir]
         if read_only:
             # Uploads belong to the project, not the session.
-            roots.append(self.scope.workdir.parent)
+            roots.append(getattr(self.scope, "project_dir", self.scope.workdir.parent))
         skills = self.skills.loaded.values() if read_only and self.skills else ()
         if self.resolve_sandbox_path is None:
             candidate = Path(value).resolve()

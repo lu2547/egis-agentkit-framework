@@ -125,7 +125,8 @@ async def test_project_context_is_built_by_core_from_managed_inputs(
     )
     seen = []
 
-    def context(workdir, artifacts, inputs, current_prompt):
+    def context(workdir, artifacts, inputs, current_prompt, *, project_dir):
+        assert project_dir == tmp_path
         seen.append((workdir, artifacts, inputs))
         return current_prompt + "\nCore project context"
 

@@ -6,6 +6,7 @@
 - 文件枚举、流式读取等派生能力复用原生 BackendBase，不依赖厂商 SDK。
 """
 
+import asyncio
 from pathlib import PurePosixPath
 
 from agentscope.tool import BackendBase, ExecResult
@@ -67,3 +68,32 @@ class EgisSandboxBackend(BackendBase):
             if not result.ok():
                 raise OSError("无法创建沙箱文件目录")
         await self.client.write_file(path, data)
+
+
+class ScheduledFileBackend(EgisSandboxBackend):
+    """Use the NAS storage's directory-fd checks for every scheduled Write/Edit."""
+
+    def __init__(self, workspace):
+        super().__init__(workspace.client, workspace.workdir)
+        self.files = workspace.egis_files
+        self.user_id = workspace.egis_user_id
+        self.project_id = workspace.egis_project_id
+
+    async def write_file(self, path: str, data: bytes) -> None:
+        candidate = PurePosixPath(path)
+        if ".." not in candidate.parts:
+            for area in ("work", "artifacts"):
+                root = self.files.area_root(self.user_id, self.project_id, area)
+                writable = root / self.files.SCHEDULE_DIRECTORY
+                if candidate != writable and candidate.is_relative_to(writable):
+                    await asyncio.to_thread(
+                        self.files.write,
+                        self.user_id,
+                        self.project_id,
+                        str(candidate.relative_to(root)),
+                        data,
+                        area=area,
+                        overwrite=True,
+                    )
+                    return
+        raise Forbidden("定时任务只能写入专用的工作和产物目录")

@@ -53,6 +53,10 @@ def build_image(config_file: Path, agentscope_source: Path, base_image: str) -> 
                 f"RUN uv pip install --no-deps /tmp/{wheel.name} && rm /tmp/{wheel.name}",
             )
         )
+        dockerfile += (
+            "\nRUN apt-get update -qq && apt-get install -y --no-install-recommends "
+            "bubblewrap && rm -rf /var/lib/apt/lists/*\n"
+        )
         files[wheel.name] = wheel.read_bytes()
         tag = compute_image_tag(dockerfile, files).replace(
             "agentscope-workspace:", "agentkit-workspace:", 1

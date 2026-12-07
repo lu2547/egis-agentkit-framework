@@ -236,7 +236,8 @@ class EgisSandboxManager(WorkspaceManagerBase):
             raise NotFound("会话未绑定项目")
         annotate_runtime(name="chat.run")
         # 项目目录由 ProjectFileManager 管理，此处只选择用户工作区的执行环境。
-        runtime_id = sandbox_binding_for(user_id, project_id, agent_id, session_id)
+        scheduled = scope is not None and scope.session_record.origin.type == "schedule"
+        runtime_id = sandbox_binding_for(user_id, project_id, agent_id, session_id, scheduled=scheduled)
         async with _report_workspace_failure(session_id), self._instance_lock(runtime_id):
             async with self._lock:
                 self._require_open(user_id, project_id)
@@ -266,7 +267,7 @@ class EgisSandboxManager(WorkspaceManagerBase):
                     self._building[runtime_id] = (user_id, project_id)
                 try:
                     workspace = await self._build_available_workspace(
-                        runtime_id, user_id, project_id, agent_id, session_id
+                        runtime_id, user_id, project_id, agent_id, session_id, scheduled=scheduled
                     )
                     async with self._lock:
                         try:
@@ -413,14 +414,14 @@ class EgisSandboxManager(WorkspaceManagerBase):
                 next_probe = loop.time() + self.probe_settings.interval_seconds
 
     async def _build_available_workspace(
-        self, runtime_id, user_id, project_id, agent_id, session_id
+        self, runtime_id, user_id, project_id, agent_id, session_id, *, scheduled=False
     ):
         # The provider can expire an instance between discovery and its first probe.
         # A fresh build repeats ownership-aware discovery under the same binding lock.
         for attempt in range(self.probe_settings.retry_attempts):
             try:
                 return await self._build_workspace(
-                    runtime_id, user_id, project_id, agent_id, session_id
+                    runtime_id, user_id, project_id, agent_id, session_id, scheduled=scheduled
                 )
             except SandboxInstanceNotFound:
                 if attempt + 1 == self.probe_settings.retry_attempts:
@@ -485,7 +486,7 @@ class EgisSandboxManager(WorkspaceManagerBase):
             await self._recycle_idle_workspaces()
 
     async def _build_workspace(
-        self, runtime_id, user_id, project_id, agent_id, session_id
+        self, runtime_id, user_id, project_id, agent_id, session_id, *, scheduled=False
     ):
         """构建 Core Workspace，具体 Client 由 Bootstrap 注入。"""
         started = time.monotonic()
@@ -515,6 +516,7 @@ class EgisSandboxManager(WorkspaceManagerBase):
                 mcp_client_factory=AuthorizedGatewayMCPClient,
                 workspace_id=workspace_id_for(user_id),
                 runtime_binding_id=runtime_id,
+                scheduled=scheduled,
             )
             try:
                 with trace_phase("sandbox.initialize"):

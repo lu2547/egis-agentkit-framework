@@ -157,15 +157,16 @@ async def test_native_workspace_uses_project_scope_for_shared_sessions(tmp_path,
 
     manager = sandbox_manager(tmp_path, monkeypatch)
     manager.files.initialize_project("alice", "project")
+    record = SimpleNamespace(origin=SimpleNamespace(type="user"))
     scope = session_execution_context.set(
-        SimpleNamespace(user_id="alice", project_id="project", session_id="first")
+        SimpleNamespace(user_id="alice", project_id="project", session_id="first", session_record=record)
     )
     try:
         first = await manager.get_workspace(
             "alice", "agent", "first", project_id="project"
         )
         session_execution_context.set(
-            SimpleNamespace(user_id="alice", project_id="project", session_id="second")
+            SimpleNamespace(user_id="alice", project_id="project", session_id="second", session_record=record)
         )
         second = await manager.get_workspace(
             "alice", "agent", "second", project_id="project"

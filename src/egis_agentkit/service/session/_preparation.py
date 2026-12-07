@@ -116,8 +116,15 @@ class SessionPreparationService:
                 mode="json"
             )
         session.state.middle_context["egis_agentkit"] = binding
-        workdir = self.files.area_root(user_id, project["id"], "work")
-        artifacts = self.files.area_root(user_id, project["id"], "artifacts")
+        scheduled = session.origin.type == "schedule"
+        workdir = self.files.area_root(
+            user_id, project["id"], "work", scheduled=scheduled
+        )
+        artifacts = self.files.area_root(
+            user_id, project["id"], "artifacts", scheduled=scheduled
+        )
+        if scheduled:
+            session.config.cwd = str(workdir)
         scope = SessionExecutionContext(
             user_id,
             agent_id,

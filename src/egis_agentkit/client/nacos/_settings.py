@@ -409,7 +409,7 @@ class SandboxWorkspaceConfig(ConfigModel):
     instructions: str = "当前执行环境为企业沙箱，工作根目录：{workdir}。"
     bootstrap_commands: list[str] = Field(
         default_factory=lambda: [
-            "apt-get update -qq && apt-get install -y --no-install-recommends curl ca-certificates ripgrep && update-ca-certificates && rm -rf /var/lib/apt/lists/*",
+            "apt-get update -qq && apt-get install -y --no-install-recommends curl ca-certificates ripgrep bubblewrap && update-ca-certificates && rm -rf /var/lib/apt/lists/*",
             "curl -LsSf https://astral.sh/uv/{uv_version}/install.sh | env UV_INSTALL_DIR=/usr/local/bin INSTALLER_NO_MODIFY_PATH=1 sh",
             "uv venv {gateway_venv}",
             "uv pip install --python {gateway_python} {pip_requirements}",

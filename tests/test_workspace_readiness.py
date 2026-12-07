@@ -257,11 +257,11 @@ async def test_cancelled_host_write_cleans_when_blocked_nas_write_eventually_fin
     loop = asyncio.get_running_loop()
     original = workspace.egis_files.write_probe_file
 
-    def blocked(*args):
+    def blocked(*args, **kwargs):
         loop.call_soon_threadsafe(entered.set)
         release.wait(2)
         try:
-            return original(*args)
+            return original(*args, **kwargs)
         finally:
             loop.call_soon_threadsafe(finished.set)
 

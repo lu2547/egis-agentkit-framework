@@ -216,7 +216,12 @@ class SessionService:
         if root["definition_type"] == "agent" and root["agent_type"] == "orchestrator":
             raise Forbidden("编排智能体只能在专家团内使用")
         # 普通会话与分支均持有项目保护；只补齐缺失目录，不覆盖已有文件。
-        await asyncio.to_thread(self.files.initialize_project, user.user_id, project_id)
+        await asyncio.to_thread(
+            self.files.initialize_project,
+            user.user_id,
+            project_id,
+            scheduled=schedule_id is not None,
+        )
         is_team = root["definition_type"] == "team"
         agents = await snapshot.members(root)
         leader_id = (
@@ -263,7 +268,7 @@ class SessionService:
                 project_id=project_id,
                 workspace_id=workspace_id_for(user.user_id),
                 session_id=sid,
-                cwd=str(self.files.area_root(user.user_id, project_id, "work")),
+                cwd=str(self.files.area_root(user.user_id, project_id, "work", scheduled=schedule_id is not None)),
                 name=title,
                 auto_name=name is None and not member,
                 model=model,

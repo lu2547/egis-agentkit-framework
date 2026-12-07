@@ -241,7 +241,13 @@ class _EgisSandboxChecks:
                 # 沙箱写、宿主读，确认双方看到的是同一持久数据。
                 await self._write_sandbox_probe(path, initial, changed)
                 actual = await asyncio.to_thread(
-                    files.read_probe_file, uid, pid, area, token, len(changed)
+                    files.read_probe_file,
+                    uid,
+                    pid,
+                    area,
+                    token,
+                    len(changed),
+                    scheduled=workspace.scheduled,
                 )
                 if actual != changed:
                     raise WorkspaceProbeError(
@@ -255,7 +261,7 @@ class _EgisSandboxChecks:
                         workspace.probe_settings.timeout_seconds
                     ):
                         await asyncio.to_thread(
-                            files.remove_probe_file, uid, pid, area, token
+                            files.remove_probe_file, uid, pid, area, token, scheduled=workspace.scheduled
                         )
 
     def _write_host_probe(self, area, token, content, created, abandoned):
@@ -266,10 +272,10 @@ class _EgisSandboxChecks:
             workspace.egis_user_id,
             workspace.egis_project_id,
         )
-        path = files.write_probe_file(uid, pid, area, token, content)
+        path = files.write_probe_file(uid, pid, area, token, content, scheduled=workspace.scheduled)
         created.set()
         if abandoned.is_set():
-            files.remove_probe_file(uid, pid, area, token)
+            files.remove_probe_file(uid, pid, area, token, scheduled=workspace.scheduled)
         return path
 
     async def _write_sandbox_probe(self, path, initial, changed):

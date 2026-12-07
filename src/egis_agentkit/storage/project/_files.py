@@ -25,6 +25,7 @@ from egis_agentkit.storage._files import FileStorage
 class ProjectFileStorage(FileStorage):
     """在通用文件存储上实现项目目录、输入保护和交付规则。"""
 
+    SCHEDULE_DIRECTORY = "schedules"
     MEMORY_DIRECTORY = ".memory"
     RESERVED = frozenset((".work", "artifacts", MEMORY_DIRECTORY))
     PROBE_DIRECTORY = ".agentkit-probes"  # 内部命名空间，禁止用于项目业务文件。
@@ -51,24 +52,29 @@ class ProjectFileStorage(FileStorage):
             return directory
         return directory
 
-    def initialize_project(self, user_id, project_id):
+    def initialize_project(self, user_id, project_id, *, scheduled=False):
         if self._nas is not None:
             return self._nas.call(
-                "project", "initialize_project", user_id=user_id, project_id=project_id
+                "project",
+                "initialize_project",
+                user_id=user_id,
+                project_id=project_id,
+                **({"scheduled": True} if scheduled else {}),
             )
         for area in ("uploads", "work", "artifacts"):
             with self.open_directory(
-                self.area_root(user_id, project_id, area), [], create=True
+                self.area_root(user_id, project_id, area, scheduled=scheduled), [], create=True
             ):
                 pass
 
-    def area_root(self, user_id, project_id, area):
+    def area_root(self, user_id, project_id, area, *, scheduled=False):
         if area not in ("work", "artifacts", "uploads"):
             raise Forbidden("非法工作区范围")
         root = self.project_root(user_id, project_id)
-        return (
-            root if area == "uploads" else root / (".work" if area == "work" else area)
-        )
+        if area == "uploads":
+            return root
+        directory = root / (".work" if area == "work" else area)
+        return directory / self.SCHEDULE_DIRECTORY if scheduled else directory
 
     def _area_parts(self, area, path):
         if any(
@@ -460,7 +466,7 @@ class ProjectFileStorage(FileStorage):
             except FileNotFoundError:
                 pass  # A retry after a completed delete is idempotent.
 
-    def write_probe_file(self, user_id, project_id, area, token, content):
+    def write_probe_file(self, user_id, project_id, area, token, content, *, scheduled=False):
         """原子写入独立探针文件；覆盖已有内容仅限当前探针的随机身份。"""
         if self._nas is not None:
             return self._nas.call(
@@ -470,14 +476,15 @@ class ProjectFileStorage(FileStorage):
                 project_id=project_id,
                 area=area,
                 token=token,
+                **({"scheduled": True} if scheduled else {}),
                 content=content,
             )
-        root = self.area_root(user_id, project_id, area)
+        root = self.area_root(user_id, project_id, area, scheduled=scheduled)
         path = self.PROBE_DIRECTORY + "/" + self._identifier(token)
         self._write_root(root, path, content, overwrite=False, max_bytes=len(content))
         return str(root / path)
 
-    def read_probe_file(self, user_id, project_id, area, token, size):
+    def read_probe_file(self, user_id, project_id, area, token, size, *, scheduled=False):
         """验证沙箱写回的数据，继续复用受管存储的防符号链接检查。"""
         if self._nas is not None:
             return self._nas.call(
@@ -487,14 +494,15 @@ class ProjectFileStorage(FileStorage):
                 project_id=project_id,
                 area=area,
                 token=token,
+                **({"scheduled": True} if scheduled else {}),
                 size=size,
             )
-        root = self.area_root(user_id, project_id, area)
+        root = self.area_root(user_id, project_id, area, scheduled=scheduled)
         return self._read_root(
             root, self.PROBE_DIRECTORY + "/" + self._identifier(token), max_bytes=size
         )[0]
 
-    def remove_probe_file(self, user_id, project_id, area, token):
+    def remove_probe_file(self, user_id, project_id, area, token, *, scheduled=False):
         """只清理当前探针文件，不删除保留目录或其他运行实例的探针。"""
         if self._nas is not None:
             return self._nas.call(
@@ -504,8 +512,9 @@ class ProjectFileStorage(FileStorage):
                 project_id=project_id,
                 area=area,
                 token=token,
+                **({"scheduled": True} if scheduled else {}),
             )
-        root = self.area_root(user_id, project_id, area)
+        root = self.area_root(user_id, project_id, area, scheduled=scheduled)
         try:
             with self.open_directory(root, [self.PROBE_DIRECTORY]) as parent:
                 self._remove_entry(parent, self._identifier(token))

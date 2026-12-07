@@ -216,5 +216,9 @@ class ProjectManager:
             files.context_inputs, scope.user_id, scope.project_id
         )
         return self.project.build_context(
-            scope.workdir, scope.artifacts_dir, paths, current_prompt
+            scope.workdir,
+            scope.artifacts_dir,
+            paths,
+            current_prompt,
+            project_dir=getattr(scope, "project_dir", scope.workdir.parent),
         )

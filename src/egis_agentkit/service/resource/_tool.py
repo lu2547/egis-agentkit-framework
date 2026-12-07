@@ -60,6 +60,7 @@ from egis_agentkit.tool._schedule_tools import (
     SCHEDULE_TOOLS,
     CreateScheduledTask,
 )
+from egis_agentkit.tool._scheduled_bash import ScheduledBash
 from egis_agentkit.tool._team_say import WorkerTeamSay
 
 from ._registry import _LocalRegistry
@@ -100,6 +101,7 @@ class FunctionToolRegistry(_LocalRegistry):
         self._native(TeamSay, "toolkit", exposure="team")
         self.native[WorkerTeamSay] = self.native[TeamSay]
         self.native[WorkspaceGlob] = self.native[Glob]
+        self.native[ScheduledBash] = self.native[Bash]
         for cls in (
             TeamCreate,
             AgentCreate,

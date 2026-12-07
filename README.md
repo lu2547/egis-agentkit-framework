@@ -75,6 +75,10 @@ Agent 当前实现见 [Agent 管理与定义](./docs/Agent管理与定义.md)，
 
 OpenSandbox Docker 工作区通过 `EgisSandboxManager` 接入。Manager 实现原生 `WorkspaceManagerBase`，负责执行绑定、缓存、并发、续期和回收；Core 继承原生 `SandboxedWorkspaceBase`，复用初始化模板并实现项目挂载、Backend 和单实例生命周期；OpenSandbox SDK 通信位于 Client。授权资源由 SessionService 调用 ResourceService.prepare_workspace 装载。运行容器按用户、项目、Agent、会话隔离，同一绑定复用环境；项目上传资料默认只读，`.work/`、`artifacts/` 可写，用户标准目录位于 NAS 的 `user/{uid}/{skills,session,projects}`。多模态卸载文件放在当前项目的 `.work/data/`；`skills/session` 下按执行绑定分区并挂入对应沙箱，避免运行资源串用；NAS 的 `session` 映射到 SDK 的 `sessions`。项目目录由创建项目时初始化，创建会话时安全补齐缺失目录，Workspace 初始化只负责用户标准目录和挂载。项目数据由文件存储共享和持久化，不新增工作区表。
 
+定时任务的手动试跑、到期执行和有状态续跑共用项目下的 `.work/schedules/`（中间文件）和 `artifacts/schedules/`（交付文件）。沙箱把项目挂为只读，并单独读写挂载这两个目录。定时 Bash 的当前目录和 Python 临时目录均指向 `.work/schedules/`。命令在独立的 Linux 文件系统、进程和网络命名空间内执行，可读取项目资料和已装载的技能，显式的工具拒绝规则继续生效。
+
+部署定时 Bash 需使用安装了 `/usr/bin/bwrap` 的沙箱镜像，并在实际 Worker 使用的容器安全策略下支持非特权用户命名空间。镜像构建脚本已包含此依赖。在相同运行用户和安全策略的 Linux 测试环境中设置 `EGIS_TEST_SCHEDULE_BWRAP=1`，运行 `pytest tests/test_schedule_workspace.py -k linux_scheduled_shell` 验证 Python、重定向和目录外拒写。隔离启动失败时，命令返回明确错误。HTTP NAS 部署先升级文件服务，再升级 API 和 Worker，以支持定时任务目录的初始化和存储探针。
+
 沙箱配置统一使用 `agentkit.workspace.runtime.mode: pks` 和同级 `sandbox` 节点。`root` 是唯一的 NAS 持久根目录，沙箱执行宿主机与实际处理文件的 Linux 服务或 Agent 节点须通过同一绝对路径访问同一份 NAS。Workspace 的 `workdir` 固定派生为 `{root}/user/{uid}`，不再单独配置 `/workspace`；Workspace Backend 默认目录、提示词和用户目录挂载目标均使用这个用户路径。沙箱直接挂载该根目录下的当前用户项目，文件无需复制。当前开发通信仍由 `OpenSandboxClient` 对接已有 SDK；开发环境需安装 OpenSandbox extra，服务端的 `storage.allowed_host_paths` 必须包含 `root`。`apiKeyEnv` 引用部署环境变量，不把密钥写进 Nacos。公司 PKS 接入通过 `init_agentkit(..., sandbox_client_factory=...)` 注入实际 Client，配置命名调整不代表已经实现公司通信协议。修改镜像和挂载后需要重启 API；已有沙箱的挂载不会自动改变，需在停止其执行后重建实例，NAS 文件保留。Manager、Workspace 直接实现原生通用基类，Backend 在 Core，提供方 SDK 仅位于 Client。
 
 

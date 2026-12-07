@@ -179,7 +179,8 @@ async def build_middlewares(
             else ToolLoopConfig()
         )
         result.insert(1, ToolLoopMiddleware(settings))
-        if memory is not None:
+        # Project memory ingestion writes .memory outside the scheduled output roots.
+        if memory is not None and scope.session_record.origin.type != "schedule":
             result.append(await memory.for_project(user, scope.project_id))
     logger.info(
         "session.prepared",

@@ -158,11 +158,12 @@ async def test_factory_shares_project_memory_across_local_agents_only(tmp_path):
     )
     marker = object()
     calls = []
-    for kind, project, expected in [
-        ("personal", "project-one", True),
-        ("expert", "project-one", True),
-        ("orchestrator", "project-two", True),
-        ("remote", "project-two", False),
+    for kind, project, origin, expected in [
+        ("personal", "project-one", "user", True),
+        ("expert", "project-one", "user", True),
+        ("orchestrator", "project-two", "user", True),
+        ("remote", "project-two", "user", False),
+        ("personal", "project-one", "schedule", False),
     ]:
         scope = SessionExecutionContext(
             user_id="alice",
@@ -171,7 +172,7 @@ async def test_factory_shares_project_memory_across_local_agents_only(tmp_path):
             definition={"agent_type": kind, "payload": {}},
             root_definition={},
             binding={"is_team": False},
-            session_record=SimpleNamespace(team_id=None),
+            session_record=SimpleNamespace(team_id=None, origin=SimpleNamespace(type=origin)),
             workdir=tmp_path / ".work",
             artifacts_dir=tmp_path / "artifacts",
             project_id=project,

@@ -23,8 +23,11 @@ def workspace_id_for(user_id: str) -> str:
 
 
 def sandbox_binding_for(
-    user_id: str, project_id: str, agent_id: str, session_id: str
+    user_id: str, project_id: str, agent_id: str, session_id: str, *, scheduled: bool = False
 ) -> str:
     """底层环境按执行绑定隔离，避免共享 Bash 绕过 Agent 资源选择。"""
-    payload = json.dumps([user_id, project_id, agent_id, session_id]).encode()
+    identity = [user_id, project_id, agent_id, session_id]
+    if scheduled:
+        identity.append("scheduled-workspace")
+    payload = json.dumps(identity).encode()
     return base64.b32encode(hashlib.sha256(payload).digest()).decode().rstrip("=")

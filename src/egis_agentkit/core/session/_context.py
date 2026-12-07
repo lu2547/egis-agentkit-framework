@@ -45,6 +45,12 @@ class SessionExecutionContext:
     configuration: AgentKitConfig | None = None
     preferences: dict[str, str] | None = None
 
+    @property
+    def project_dir(self) -> PurePosixPath:
+        if self.session_record.origin.type == "schedule":
+            return self.workdir.parent.parent
+        return self.workdir.parent
+
 
 session_execution_context: ContextVar[SessionExecutionContext | None] = ContextVar(
     "egis_execution_scope", default=None

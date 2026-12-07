@@ -305,6 +305,7 @@ async def test_system_default_workspace_tools_load_without_installation_or_grant
     scope = SimpleNamespace(
         user_id=alice.user_id,
         session_id="one",
+        session_record=SimpleNamespace(origin=SimpleNamespace(type="user")),
         agent_id="agent",
         project_id="project",
         definition={"agent_type": "personal", "payload": {}},

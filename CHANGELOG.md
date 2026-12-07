@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.5 — 2026-12-07
+
+- 修复定时任务在 `dont_ask` 模式下误拒绝 Python 和 Shell 重定向的问题。试跑、到期执行和有状态续跑共用项目下的 `.work/schedules/` 与 `artifacts/schedules/` 两个可写目录，其余项目文件只读。
+- 定时 Bash 在独立的 Linux 文件系统、进程和网络命名空间运行。沙箱镜像需安装 `bubblewrap`，运行环境需支持非特权用户命名空间。
+- 对话中创建提醒时优先使用平台调度工具。提醒到期后，助手直接输出提醒内容。
+
+[升级与回退说明](https://github.com/lu2547/egis-agentkit-framework/blob/1.0.5/scripts/releases/1.0.5/README.md)
+
 ## 1.0.4 — 2026-12-05
 
 - 会话工具清单按批次读取用户、资源和授权。工具实际执行时仍校验当前权限。

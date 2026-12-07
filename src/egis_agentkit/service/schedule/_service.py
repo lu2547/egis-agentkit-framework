@@ -32,7 +32,7 @@ _RUN_FIELDS = (
     "archived_at",
     "summary",
 )
-_FILE_AREAS = {"work": "", "artifacts": "../artifacts/", "uploads": "../"}
+_FILE_AREAS = {"work", "artifacts", "uploads"}
 
 
 def public_run(row):
@@ -259,13 +259,18 @@ class ScheduleService:
                 schedule_id=run["schedule_id"],
             )
             session = await self.sessions.get_session_record(user, view["session_id"])
-        instruction = snapshot["description"]
+        instruction = (
+            "平台已触发本次定时任务。现在执行下方任务内容，重复周期由平台管理。"
+            "如果任务只要求提醒用户，直接回复提醒正文即可。\n\n"
+            + snapshot["description"]
+        )
         if entries:
             paths = []
             for entry in entries:
                 area, _, path = entry.partition("/")
-                paths.append(f"- {_FILE_AREAS[area]}{path}")
-            instruction += "\n\n项目文件（相对于工作目录）\n" + "\n".join(paths)
+                root = self.projects.files.area_root(user.user_id, project_id, area)
+                paths.append(f"- {root / path}")
+            instruction += "\n\n项目文件（绝对路径）\n" + "\n".join(paths)
         return session, instruction
 
     async def _find_session(self, user, run):

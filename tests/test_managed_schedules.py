@@ -114,10 +114,29 @@ async def test_trial_reaches_native_dispatcher_and_persists_reply(
     from agentscope.formatter import OpenAIChatFormatter
     from agentscope.message import TextBlock, ToolCallBlock
     from agentscope.model import ChatModelBase, ChatResponse
-    from agentscope.permission import PermissionMode
+    from agentscope.permission import (
+        PermissionBehavior,
+        PermissionEngine,
+        PermissionMode,
+    )
+    from agentscope.tool import Edit, ExecResult, LocalBackend, Write
     from runtime_helpers import stub_sandbox_provider
 
     stub_sandbox_provider(monkeypatch)
+    original_exec = LocalBackend.exec_shell
+    expected = {
+        "ls -la . 2>/dev/null": b"report.md",
+        "python3 -c 'print(7913)'": b"7913",
+    }
+
+    async def sandbox_exec(backend, argv, *, cwd=None, timeout=None):
+        if argv[0] == "/usr/bin/bwrap":
+            assert argv[-4:-1] == ["--", "/bin/sh", "-c"]
+            assert cwd.endswith("/.work/schedules")
+            return ExecResult(0, expected[argv[-1]], b"")
+        return await original_exec(backend, argv, cwd=cwd, timeout=timeout)
+
+    monkeypatch.setattr(LocalBackend, "exec_shell", sandbox_exec)
     configure_test_issuer(monkeypatch)
     monkeypatch.setenv(
         "TEST_DOWNLOAD", "download-secret-with-more-than-thirty-two-bytes"
@@ -159,6 +178,8 @@ async def test_trial_reaches_native_dispatcher_and_persists_reply(
                             )
                         ],
                     )
+                if result.state == "denied":
+                    return ChatResponse(is_last=True, content=[TextBlock(text="命令被拒绝")])
                 assert result.state == "success", result.output
                 if call_id == "run-python":
                     assert "7913" in str(result.output)
@@ -218,7 +239,12 @@ async def test_trial_reaches_native_dispatcher_and_persists_reply(
                 run = await finished(run_id)
                 assert run["status"] == "succeeded", run
                 assert run["reply_id"] and run["summary"] == "已整理周报"
-                assert "整理项目周报" in hints
+                assert any(
+                    "平台已触发本次定时任务" in hint
+                    and "直接回复提醒正文" in hint
+                    and "整理项目周报" in hint
+                    for hint in hints
+                )
                 session = await app.state.egis_services.sessions.get_session_record(
                     alice,
                     run["session_id"],
@@ -239,21 +265,57 @@ async def test_trial_reaches_native_dispatcher_and_persists_reply(
 
                 # Emulate a task whose planned time arrived while the service was down.
                 planned = datetime.now(UTC).replace(second=0, microsecond=0)
+                automatic_body = {
+                    **body,
+                    "enabled": False,
+                    "timezone": "UTC",
+                    "rule": {
+                        "kind": "once",
+                        "date": planned.date().isoformat(),
+                        "time": planned.strftime("%H:%M"),
+                    },
+                }
                 automatic = await client.post(
                     "/manager/schedules",
-                    json={
-                        **body,
-                        "enabled": False,
-                        "timezone": "UTC",
-                        "rule": {
-                            "kind": "once",
-                            "date": planned.date().isoformat(),
-                            "time": planned.strftime("%H:%M"),
-                        },
-                    },
+                    json={**automatic_body, "permission_mode": "dont_ask"},
                 )
                 assert automatic.status_code == 201, automatic.text
                 auto_id = automatic.json()["id"]
+                task_url = f"/manager/schedules/{auto_id}"
+                old_trial = await client.post(f"{task_url}/run")
+                assert old_trial.status_code == 202, old_trial.text
+                old = await finished(old_trial.json()["id"])
+                assert old["input_snapshot"]["permission_mode"] == "dont_ask"
+                assert old["summary"] == "已整理周报"
+                async with app.state.egis_kit.bus.coordinator.bind(
+                    old["session_id"]
+                ) as scope:
+                    engine = PermissionEngine(
+                        scope.session_record.state.permission_context
+                    )
+                    for directory in (scope.workdir, scope.artifacts_dir):
+                        for tool in (Write(), Edit()):
+                            decision = await engine.check_permission(
+                                tool, {"file_path": str(directory / "report.md")}
+                            )
+                            assert decision.behavior == PermissionBehavior.ALLOW
+                old_message = await app.state.storage.get_message(
+                    alice.user_id, old["session_id"], old["reply_id"]
+                )
+                assert any(
+                    block.name == "Bash" and block.state == "success"
+                    for block in old_message.get_content_blocks("tool_result")
+                )
+
+                edited = await client.patch(
+                    task_url, json={**automatic_body, "permission_mode": "bypass"}
+                )
+                assert edited.status_code == 200, edited.text
+                new_trial = await client.post(f"{task_url}/run")
+                assert new_trial.status_code == 202, new_trial.text
+                new = await finished(new_trial.json()["id"])
+                assert new["input_snapshot"]["permission_mode"] == "bypass"
+                assert new["summary"] == "已整理周报"
                 await storage.schedules.update(
                     alice.user_id,
                     auto_id,
@@ -263,14 +325,20 @@ async def test_trial_reaches_native_dispatcher_and_persists_reply(
                     },
                 )
                 async with asyncio.timeout(8):
-                    while not (
-                        runs := await storage.schedules.list_runs(
+                    while True:
+                        runs = await storage.schedules.list_runs(
                             alice.user_id, schedule_id=auto_id
                         )
-                    ):
+                        automatic_run = next(
+                            (row for row in runs if row["trigger_type"] == "scheduled"),
+                            None,
+                        )
+                        if automatic_run:
+                            break
                         await asyncio.sleep(0.1)
-                scheduled = await finished(runs[0]["id"])
+                scheduled = await finished(automatic_run["id"])
                 assert scheduled["status"] == "succeeded"
+                assert scheduled["summary"] == "已整理周报"
                 auto_session = await app.state.egis_services.sessions.get_session_record(
                     alice, scheduled["session_id"]
                 )
@@ -437,13 +505,18 @@ async def test_chat_model_sees_selected_schedule_tool_without_legacy_group(
                 entry["function"]["name"]: entry["function"]["parameters"]
                 for entry in (tools or [])
             }
+            prompt = "\n".join(
+                message.get_text_content()
+                for message in messages
+                if message.role == "system"
+            )
             times = [
                 hint.hint
                 for message in messages
                 for hint in message.get_content_blocks("hint")
                 if isinstance(hint.hint, str) and "<current-time>" in hint.hint
             ]
-            calls.put_nowait((schemas, times))
+            calls.put_nowait((schemas, times, prompt))
             if "CreateScheduledTask" in schemas:
                 return ChatResponse(
                     is_last=True,
@@ -536,7 +609,8 @@ async def test_chat_model_sees_selected_schedule_tool_without_legacy_group(
                     assert response.status_code == 200, response.text
                     return await asyncio.wait_for(calls.get(), timeout=8)
 
-                original, times = await tools_for_request()
+                original, times, prompt = await tools_for_request()
+                assert "CreateScheduledTask" in prompt and "定时任务页面" in prompt
                 assert "<timezone>Asia/Shanghai</timezone>" in times[-1]
                 timestamp = (
                     times[-1]
@@ -558,7 +632,7 @@ async def test_chat_model_sees_selected_schedule_tool_without_legacy_group(
                 assert "CreateScheduledTask" not in original
 
                 await services.resources.install(alice, "tool", "CreateScheduledTask")
-                selected, _ = await tools_for_request()
+                selected, _, _ = await tools_for_request()
                 assert "CreateScheduledTask" in selected
                 assert not {"RunScheduledTask", "DeleteScheduledTask"}.intersection(
                     selected
