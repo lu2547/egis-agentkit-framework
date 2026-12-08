@@ -610,7 +610,7 @@ async def test_chat_model_sees_selected_schedule_tool_without_legacy_group(
                     return await asyncio.wait_for(calls.get(), timeout=8)
 
                 original, times, prompt = await tools_for_request()
-                assert "CreateScheduledTask" in prompt and "定时任务页面" in prompt
+                assert "CreateScheduledTask" not in prompt
                 assert "<timezone>Asia/Shanghai</timezone>" in times[-1]
                 timestamp = (
                     times[-1]
@@ -632,8 +632,9 @@ async def test_chat_model_sees_selected_schedule_tool_without_legacy_group(
                 assert "CreateScheduledTask" not in original
 
                 await services.resources.install(alice, "tool", "CreateScheduledTask")
-                selected, _, _ = await tools_for_request()
+                selected, _, prompt = await tools_for_request()
                 assert "CreateScheduledTask" in selected
+                assert "CreateScheduledTask" in prompt
                 assert not {"RunScheduledTask", "DeleteScheduledTask"}.intersection(
                     selected
                 )

@@ -51,12 +51,12 @@ async def test_uploaded_pdf_is_named_by_its_readable_project_path(storage, tmp_p
         scope = session_execution_context.get()
         policy = build_tool_access_middleware(alice, scope, PermissionService(storage))
         prompt = await project_prompt(scope, tmp_path).on_system_prompt(None, "system")
-        assert str(target) in prompt and "pages" in prompt
-        assert (
-            "上传资料直接位于根目录" in prompt
-            and ".work/" in prompt
-            and "artifacts/" in prompt
-        )
+        assert str(target) in prompt
+        assert str(scope.project_dir) in prompt
+        assert str(scope.workdir) in prompt and str(scope.artifacts_dir) in prompt
+        assert "只读" in prompt and "副本" in prompt
+        assert "历史版本" in prompt and "最终交付物" in prompt
+        assert "[报告.pdf](artifacts/报告.pdf)" in prompt
         assert str(archive) not in prompt
         assert str(internal) not in prompt and str(final) not in prompt
 

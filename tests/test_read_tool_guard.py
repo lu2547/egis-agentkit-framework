@@ -7,7 +7,7 @@ import pytest
 from agentscope.message import ToolCallBlock
 from agentscope.state import AgentState
 from agentscope.tool import Read, Toolkit
-from runtime_helpers import project_prompt, sandbox_manager, workspace_dependencies
+from runtime_helpers import sandbox_manager, workspace_dependencies
 
 from egis_agentkit.middleware.workspace._workspace_read_guard_middleware_impl import (
     ReadToolGuardMiddleware,
@@ -156,27 +156,19 @@ async def test_plain_text_pagination_and_pdf_and_image_remain_native(
 
 
 @pytest.mark.asyncio
-async def test_prompt_names_read_formats_without_upload_archive_instruction(tmp_path):
-    from types import SimpleNamespace
-
-    project = tmp_path / "user/alice/projects/project"
-    work = project / ".work"
-    work.mkdir(parents=True)
-    prompt = await project_prompt(
-        SimpleNamespace(
-            user_id="alice",
-            project_id="project",
-            workdir=work,
-            artifacts_dir=project / "artifacts",
-        ),
-        tmp_path,
-    ).on_system_prompt(None, "system")
-    assert "按页记录页号和结论" in prompt
-    assert "uploads 归档路径" not in prompt
-    assert "直接用原生 Read" not in prompt
-    assert "Word、PPT、Excel" in prompt and "二进制" in prompt
-    assert "告知用户无法解析即可" in prompt
-    assert "先转成 Markdown" not in prompt
+async def test_workspace_read_schema_describes_formats_when_the_tool_is_exposed(
+    tmp_path, monkeypatch
+):
+    manager, toolkit = await tools(tmp_path, monkeypatch)
+    try:
+        schemas = await toolkit.get_tool_schemas()
+        read = next(s["function"] for s in schemas if s["function"]["name"] == "Read")
+        description = read["description"]
+        assert "Office" in description and "压缩包" in description
+        assert "all files on the machine" not in description
+        assert "PDF" in description and "pages" in description
+    finally:
+        await manager.close_all()
 
 
 @pytest.mark.asyncio

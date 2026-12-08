@@ -123,7 +123,9 @@ async def test_workspace_prepares_mount_sources_before_binding(
         if sandbox_state == "matching":
             assert workspace.sandbox_id == "existing"
         assert workspace.workdir == str(tmp_path / "user/alice")
-        assert str(tmp_path / "user/alice") in await workspace.get_instructions()
+        instructions = await workspace.get_instructions()
+        assert f"沙箱挂载根目录：{tmp_path / 'user/alice'}" in instructions
+        assert "工作根目录" not in instructions
         assert (project / "input.txt").read_bytes() == b"keep input"
         assert not (root / "data").exists()
         assert not (root / "mcp").exists()

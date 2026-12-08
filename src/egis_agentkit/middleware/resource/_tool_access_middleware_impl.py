@@ -5,11 +5,15 @@ from __future__ import annotations
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Awaitable, Callable, Mapping, Protocol
 
+from agentscope.app._tool import TeamSay
 from agentscope.middleware import MiddlewareBase
 from agentscope.permission import PermissionBehavior, PermissionDecision
 
 from egis_agentkit.core.agent._invite_tool import ExpertInvite
+from egis_agentkit.core.agent._work_rules import with_work_rules
 from egis_agentkit.errors import AgentKitError, Forbidden
+from egis_agentkit.tool._internet_search_tool import InternetSearch
+from egis_agentkit.tool._team_say import TEAM_SAY_DESCRIPTION
 
 if TYPE_CHECKING:
     from agentscope.agent import Agent
@@ -108,22 +112,45 @@ class ToolAccessMiddleware(MiddlewareBase):
             yield event
 
     async def on_model_call(self, agent, input_kwargs, next_handler):
-        if not input_kwargs.get("tools"):
-            return await next_handler(**input_kwargs)
+        request = dict(input_kwargs)
+        tools = request.get("tools")
+        if tools:
+            tools = await self._authorized_schemas(agent, tools)
+            request["tools"] = tools
+        messages = request.get("messages")
+        if messages and messages[0].role == "system":
+            request["messages"] = with_work_rules(
+                messages, tools or [], request.get("tool_choice")
+            )
+        return await next_handler(**request)
+
+    async def _authorized_schemas(self, agent, schemas):
         # Native toolkit adds certain tools while preparing model input, after
         # on_reply. Check those and active MCP tools against the same policy.
         selected = await agent.toolkit._get_available_tools(
             agent.state.tool_context.activated_groups
         )
         candidates = []
-        for schema in input_kwargs["tools"]:
+        for schema in schemas:
             registered = selected.get(schema.get("function", {}).get("name"))
             if registered is None or self._team_restricted(registered.tool):
                 continue
+            # The optional legacy entry returns only “待实现”; offer real search providers.
+            if type(registered.tool) is InternetSearch:
+                continue
+            if type(registered.tool) is ExpertInvite:
+                schema = registered.tool.model_schema(schema)
+                if schema is None:
+                    continue
+            elif type(registered.tool) is TeamSay:
+                # Native leader instructions refer to unavailable team-creation tools.
+                schema = {
+                    **schema,
+                    "function": {**schema["function"], "description": TEAM_SAY_DESCRIPTION},
+                }
             candidates.append((schema, registered.tool))
         allowed = await self._authorized_ids(agent, [tool for _, tool in candidates])
-        schemas = [schema for schema, tool in candidates if id(tool) in allowed]
-        return await next_handler(**{**input_kwargs, "tools": schemas})
+        return [schema for schema, tool in candidates if id(tool) in allowed]
 
     async def _authorized_ids(self, agent, tools):
         if self.authorize_tools is not None:

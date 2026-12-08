@@ -31,6 +31,21 @@ def sse(event, value):
     return f"event: {event}\ndata: {json.dumps(value, ensure_ascii=False)}\n\n"
 
 
+async def test_knowledge_search_returns_web_evidence_from_the_same_endpoint():
+    assert "互联网" in KnowledgeBaseSearch.description
+    result = await query_tool(
+        sse("result", {"status": "ok", "source": "web", "answer": "公开披露",
+                       "items": [{"title": "公告", "url": "https://example.org/report", "snippet": "公告原文"}]})
+        + sse("done", {"status": "ok"}),
+    )
+    assert result.state == ToolResultState.SUCCESS
+    assert "https://example.org/report" in result.content[0].text
+    assert result.metadata["knowledge_search"]["references"] == [{
+        "index": 1, "source": "web", "title": "公告", "snippet": "公告原文",
+        "url": "https://example.org/report",
+    }]
+
+
 async def test_agent_dispatches_knowledge_search_with_another_read_only_tool():
     class SearchModel(ChatModelBase):
         formatter = OpenAIChatFormatter()
@@ -144,6 +159,10 @@ async def test_chat_waits_for_parallel_searches_before_finishing(
 
         async def __call__(self, messages, tools=None, tool_choice=None):
             results = [r for m in messages for r in m.get_content_blocks("tool_result")]
+            prompt = messages[0].get_text_content()
+            assert "<workspace>" in prompt and prompt.count("<rule>") == 1
+            assert "主动调用知识搜索工具 KnowledgeBaseSearch" in prompt
+            assert "你是用户的工作助理。" in prompt and "read_when:" not in prompt
             if results:
                 content = [TextBlock(text="、".join(sorted(r.state for r in results)))]
             else:

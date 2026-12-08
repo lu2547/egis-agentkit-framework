@@ -15,10 +15,10 @@ from agentscope.permission import (
     PermissionEngine,
     PermissionMode,
 )
-from agentscope.tool import Read, Toolkit
+from agentscope.tool import Read, ToolChoice, Toolkit
 from agentscope.workspace import WorkspaceBase
 from egis_agentkit_app.bootstrap._skill_assistant import provision_skill_assistant
-from runtime_helpers import session_middlewares
+from runtime_helpers import model_request, session_middlewares
 from test_app_http import app_snapshot
 from test_domain import expert, identities
 from test_resources import archive
@@ -31,7 +31,7 @@ from egis_agentkit.bootstrap._skill_tools import deploy_skill_tools
 from egis_agentkit.client.nacos._settings import AccessConfig
 from egis_agentkit.core.skill._assistant import SKILL_ASSISTANT_ID
 from egis_agentkit.errors import CollaborationSessionBusy, Conflict, Forbidden
-from egis_agentkit.middleware import ToolAccessMiddleware
+from egis_agentkit.middleware import TeamPromptMiddleware, ToolAccessMiddleware
 from egis_agentkit.service._user import UserService
 from egis_agentkit.service.access._grant import GrantService
 from egis_agentkit.service.access._permission import PermissionService
@@ -53,7 +53,9 @@ async def setup_task(storage, tmp_path, *, project_name=None):
     _, _, alice, _ = await identities(storage)
     agents = AgentManager(storage)
     personal = await PersonalManager(storage).get_or_add_definition(alice)
-    writer = await agents.add_definition(alice, expert())
+    definition = expert()
+    definition.payload["description"] = "整理年度材料并撰写报告"
+    writer = await agents.add_definition(alice, definition)
     tasks = SessionService(storage, tmp_path)
     project = await tasks.projects.create(alice, project_name) if project_name else None
     task = await tasks.add_session(
@@ -152,20 +154,21 @@ async def test_candidate_checkbox_scopes_model_invitation_to_current_user(
             invite = await toolkit.get_tool("AgentInvite")
             assert invite is not None
             assert writer["payload"]["description"] in invite.description
-            async def model_tool_names():
-                call = await middleware.on_model_call(
-                    agent,
-                    {"tools": await toolkit.get_tool_schemas()},
-                    AsyncMock(side_effect=lambda **params: params),
-                )
-                return {tool["function"]["name"] for tool in call["tools"]}
+            team_prompt = build_team_prompt_middleware(scope)
 
-            assert await model_tool_names() == {"AgentInvite"}
+            async def shown():
+                request = await model_request(
+                    agent, [middleware, team_prompt], await toolkit.get_tool_schemas()
+                )
+                return (
+                    {tool["function"]["name"] for tool in request["tools"]},
+                    request["messages"][0].get_text_content(),
+                )
+
+            names, prompt = await shown()
+            assert names == {"AgentInvite"} and writer["payload"]["description"] not in prompt
             if batch_display:
                 single.assert_not_awaited()
-            assert await build_team_prompt_middleware(scope).on_system_prompt(
-                agent, "base"
-            ) == "base"
             (target,) = invite.input_schema["properties"]["target"]["enum"]
             assert await authorize(agent, invite, {"target": target, "prompt": "请整理材料"})
             assert await toolkit.get_tool("TeamCreate") is None
@@ -195,14 +198,13 @@ async def test_candidate_checkbox_scopes_model_invitation_to_current_user(
             assert decision.behavior == PermissionBehavior.ALLOW
             result = await invite(target=target, prompt="请整理材料")
             assert result.state == "success"
-            assert await model_tool_names() == {"AgentInvite", "TeamSay"}
-            assert "可通过 AgentInvite 邀请已勾选的候选专家" in (
-                await build_team_prompt_middleware(scope).on_system_prompt(
-                    agent, "base"
-                )
-            )
+            names, roster = await shown()
+            assert names == {"TeamSay"} and "AgentInvite" not in roster
             team = await storage.get_team(alice.user_id, scope.session_record.team_id)
             (member,) = team.data.members
+            handle = f"{writer['agent_name']}@{member.agent_id[:8]}"
+            entry = next(line for line in roster.splitlines() if handle in line)
+            assert writer["payload"]["description"] in entry
             (projected,) = await bus.collaborator_progress.list(scope.session_id)
             assert projected["worker_session_id"] == member.session_id
             assert projected["status"] == "queued"
@@ -259,9 +261,8 @@ async def test_explicit_skill_install_dispatches_once_to_the_authorized_expert(
         ):
             await prepare(agent, ambiguous)
             assert scope.session_record.team_id is None
-        assert await build_team_prompt_middleware(scope).on_system_prompt(
-            agent, "个人助理提示词"
-        ) == "个人助理提示词"
+        request = await model_request(agent, [build_team_prompt_middleware(scope)], [], "个人助理提示词")
+        assert request["messages"][0].get_text_content() == "个人助理提示词"
 
         explicit = message("帮我安装这个技能", "format-report.zip")
         await prepare(agent, explicit)
@@ -392,6 +393,12 @@ async def _check_team_delivery(storage, bus, task, member, peer):
     peer_inbox = MessageBusKeys.inbox(peer.session_id)
     await bus.queue_drain(leader_inbox)
 
+    constrained = await model_request(
+        worker, [TeamPromptMiddleware(invited_member=True)], await worker.toolkit.get_tool_schemas(),
+        tool_choice=ToolChoice(mode="none"),
+    )
+    assert "TeamSay" not in constrained["messages"][0].get_text_content()
+
     for args in ({}, {"to": None}):
         call = ToolCallBlock(
             id="report", name="TeamSay", input=json.dumps({"content": "已完成", **args})
@@ -412,6 +419,8 @@ async def _check_team_delivery(storage, bus, task, member, peer):
             )
         )
         assert loop._last_tool_call_reports_to_leader(worker)
+        request = await model_request(worker, [TeamPromptMiddleware(invited_member=True)], [])
+        assert "TeamSay" not in request["messages"][0].get_text_content()
         received = await bus.queue_drain(leader_inbox)
         assert len(received) == 1 and "已完成" in str(received)
         assert await bus.queue_drain(peer_inbox) == []
@@ -809,10 +818,8 @@ async def test_native_worker_keeps_its_version_and_permission_gate_blocks_roster
                 assert decision.behavior == PermissionBehavior.DENY
             team = await storage.get_team("alice", scope.session_record.team_id)
             member = team.data.members[0]
-            assert (
-                f"{writer['agent_name']}@{member.agent_id[:8]}"
-                in await team_prompt.on_system_prompt(agent, "system")
-            )
+            request = await model_request(agent, [middleware, team_prompt], await toolkit.get_tool_schemas())
+            assert f"{writer['agent_name']}@{member.agent_id[:8]}" in request["messages"][0].get_text_content()
         async with SessionPreparationService(storage, tmp_path).bind(
             member.session_id
         ) as scope:

@@ -3,6 +3,8 @@
 from functools import partial
 from pathlib import Path
 
+from agentscope.message import SystemMsg
+
 from egis_agentkit.bootstrap._middlewares import build_middlewares
 from egis_agentkit.middleware.session._session_callback_middleware_impl import (
     SessionCallbackMiddleware,
@@ -120,4 +122,23 @@ def workspace_dependencies():
             runtime_commands=[[sys.executable, "-c", "import sys"]],
         ),
         lock=WorkspaceLockConfig(),
+    )
+
+async def model_request(agent, middlewares, tools, prompt="system", *, tool_choice=None):
+    """运行 SDK 的系统提示和模型请求两层钩子，捕获真正展示的数据。"""
+    async def capture(**params):
+        return params
+
+    async def wrap(middleware, downstream, **params):
+        return await middleware.on_model_call(agent, params, downstream)
+
+    for middleware in middlewares:
+        if middleware.is_implemented("on_system_prompt"):
+            prompt = await middleware.on_system_prompt(agent, prompt)
+    handler = capture
+    for middleware in reversed(middlewares):
+        if middleware.is_implemented("on_model_call"):
+            handler = partial(wrap, middleware, handler)
+    return await handler(
+        messages=[SystemMsg("system", prompt)], tools=tools, tool_choice=tool_choice
     )

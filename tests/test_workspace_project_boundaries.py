@@ -138,6 +138,72 @@ async def test_project_context_is_built_by_core_from_managed_inputs(
     assert seen == [(scope.workdir, scope.artifacts_dir, [str(tmp_path / "input.pdf")])]
 
 
+@pytest.mark.parametrize(
+    ("content", "metadata"),
+    [
+        ("看一下\n\n已上传的项目资料（工作空间根目录）：\n- doc/report.txt", {}),
+        (
+            "看一下【项目文件：doc/report.txt】",
+            {"project_file_references": [{"path": "doc/report.txt"}]},
+        ),
+        (
+            "看一下【文件引用：doc/report.txt】",
+            {"preview_references": [{"path": "doc/report.txt"}]},
+        ),
+        (
+            [
+                {
+                    "type": "data",
+                    "name": "report.png",
+                    "source": {"type": "base64", "media_type": "image/png", "data": "AA=="},
+                }
+            ],
+            {},
+        ),
+    ],
+    ids=["upload", "project-file", "preview", "native-attachment"],
+)
+@pytest.mark.asyncio
+async def test_workspace_uses_current_turn_file_references_without_listing_other_inputs(
+    tmp_path, content, metadata
+):
+    from types import SimpleNamespace
+
+    from agentscope.message import UserMsg
+    from agentscope.state import AgentState
+    from runtime_helpers import project_prompt
+
+    from egis_agentkit.storage.project._files import ProjectFileStorage
+
+    files = ProjectFileStorage(tmp_path)
+    unrelated = files.write("alice", "project", "unrelated.txt", b"data", area="uploads")
+    state = AgentState(context=[UserMsg("user", content, metadata=metadata)])
+    scope = SimpleNamespace(
+        user_id="alice",
+        project_id="project",
+        workdir=unrelated.parent / ".work",
+        artifacts_dir=unrelated.parent / "artifacts",
+    )
+    callback = project_prompt(scope, tmp_path)
+    agent = SimpleNamespace(state=state)
+    assert unrelated.name not in await callback.on_system_prompt(agent, "system")
+    state.context.append(UserMsg("user", "这个项目还有哪些资料？"))
+    assert str(unrelated) in await callback.on_system_prompt(agent, "system")
+
+
+def test_scheduled_workspace_uses_its_writable_subdirectories_for_delivery(tmp_path):
+    from egis_agentkit.core.project._project import Project
+
+    work = tmp_path / ".work/schedules"
+    delivery = tmp_path / "artifacts/schedules"
+    prompt = Project.build_context(work, delivery, [], "system", project_dir=tmp_path)
+    assert f"项目根目录：{tmp_path}\n" in prompt
+    assert f"本次工作目录：{work}\n" in prompt
+    assert f"最终交付目录：{delivery}\n" in prompt
+    assert "其余项目文件只读" in prompt
+    assert "[报告.pdf](artifacts/schedules/报告.pdf)" in prompt
+
+
 @pytest.mark.asyncio
 async def test_project_deletion_releases_runtime_mounts_before_removing_files(
     storage, tmp_path

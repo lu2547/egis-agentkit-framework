@@ -146,10 +146,27 @@ async def test_disabling_optional_tool_does_not_expose_an_obsolete_registration(
     async with storage.definition_write() as write:
         await write.assets.insert_asset(previous, actor="system")
     admin = await kit.services.users.get("admin")
-    await resources.set_asset_enabled(admin, "tool", "KnowledgeBaseSearch", "1.1.0", False, admin=True)
+    await resources.set_asset_enabled(admin, "tool", "KnowledgeBaseSearch", current.resource_version, False, admin=True)
     assert "KnowledgeBaseSearch" not in {
         item["resource_id"] for item in (await resources.catalog_page(alice, "tool"))["items"]
     }
+
+
+async def test_unified_search_upgrade_respects_existing_admin_disable(storage, tmp_path):
+    from egis_agentkit.tool._knowledgebase_tool import KnowledgeBaseSearch
+
+    config = SimpleNamespace(snapshot=app_snapshot(tmp_path))
+    kit = init_agentkit(config, None, engine=storage.engine, manage_logging=False)
+    registry = kit.services.resources.tool_registry
+    key = registry.native[KnowledgeBaseSearch]
+    assert key != ("KnowledgeBaseSearch", "1.1.0")
+    old = registry.catalog[key].model_copy(update={"resource_version": "1.1.0", "is_enabled": False})
+    async with storage.definition_write() as write:
+        await write.assets.insert_asset(old, actor="system")
+    await registry.seed()
+    await registry.seed()
+    [new] = await storage.assets.get_many("tool", [key])
+    assert not new["is_enabled"]
 
 
 async def test_internet_search_placeholder_requires_personal_selection(

@@ -356,7 +356,7 @@ async def _apply_invitations(
             _check(
                 await TeamCreate(**deps)(
                     name="当前对话专家协作",
-                    description="用户明确邀请的预配置专家在当前项目协作；使用 TeamSay 汇报成果。",
+                    description="用户明确邀请的预配置专家在当前项目协作。",
                 )
             )
         except BaseException:
@@ -418,7 +418,7 @@ async def _apply_invitations(
                     first_task = prompt
                     if request.get("source") != "agent_invite":
                         first_task = (
-                            "你已受用户明确邀请，和个人智能体在同一项目工作目录协作。请完成与你专长有关的工作，并用 TeamSay 向组长汇报。当前用户输入：\n"
+                            "请处理以下需求中与你专长相关的部分。用户原话：\n"
                             + prompt
                         )
                     _check(
