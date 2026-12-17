@@ -17,7 +17,7 @@ from egis_agentkit.client.nacos._settings import (
     ProjectDeliveryConfig,
     ProjectScanConfig,
 )
-from egis_agentkit.errors import Conflict, Forbidden, InvalidRequest, NotFound
+from egis_agentkit.errors import AgentKitError, Conflict, Forbidden, InvalidRequest, NotFound
 from egis_agentkit.storage._directory import is_link
 from egis_agentkit.storage._files import FileStorage
 
@@ -493,6 +493,72 @@ class ProjectFileStorage(FileStorage):
     ):
         """兼容旧 NAS 客户端的扫描请求。工作文件只在显式交付时复制。"""
         return None
+
+    def _child_path(self, area, parts, name):
+        """单次目录操作只接受当前目录的直接子项，不能传入相对路径。"""
+        if not isinstance(name, str) or name in ("", ".", "..") or "/" in name:
+            raise InvalidRequest("请选择当前目录中的文件或文件夹")
+        path = "/".join([*parts, name])
+        self._area_parts(area, path)
+        return path
+
+    def create_folder(self, user_id, project_id, area, path, name):
+        if self._nas is not None:
+            return self._nas.call(
+                "project", "create_folder", user_id=user_id, project_id=project_id,
+                area=area, path=path, name=name,
+            )
+        root = self.area_root(user_id, project_id, area)
+        parts = self._area_parts(area, path)
+        self._child_path(area, parts, name)
+        if not name.strip() or len(name.encode()) > 255 or any(ord(c) < 32 for c in name):
+            raise InvalidRequest("文件夹名称无效或过长")
+        if area == "uploads" and not parts and name == "产物":
+            raise Conflict("工作空间已存在产物目录")
+        with self.open_directory(root, parts) as parent:
+            try:
+                parent.mkdir(name)
+                item = self._directory_item(parent, parts, name)
+            except FileExistsError as exc:
+                raise Conflict("同名文件或文件夹已存在") from exc
+            except OSError as exc:
+                raise AgentKitError("创建文件夹失败，请检查目录权限和存储空间", 503) from exc
+            if not item or not item["is_directory"]:
+                raise Conflict("文件夹已变更，请刷新目录")
+            return item
+
+    def remove_many(self, user_id, project_id, area, path, names):
+        """先验证整批路径，再通过同一个目录描述符逐项删除，单独返回失败项。"""
+        if self._nas is not None:
+            return self._nas.call(
+                "project", "remove_many", user_id=user_id, project_id=project_id,
+                area=area, path=path, names=names,
+            )
+        root = self.area_root(user_id, project_id, area)
+        parts = self._area_parts(area, path)
+        if not isinstance(names, list) or not names:
+            raise InvalidRequest("请选择需要删除的文件或文件夹")
+        targets = {self._child_path(area, parts, name): name for name in names}
+        deleted, failed = [], []
+        with self.open_directory(root, parts) as parent:
+            for target, name in targets.items():
+                try:
+                    self._remove_entry(parent, name)
+                except FileNotFoundError:
+                    # 子文件被并发移走时，父目录仍可能存在。
+                    try:
+                        parent.stat(name)
+                    except FileNotFoundError:
+                        deleted.append(target)
+                        continue
+                    except OSError:
+                        pass
+                    failed.append({"path": target, "message": "目录内容已变化，请刷新后重试"})
+                except OSError:
+                    failed.append({"path": target, "message": "删除失败，请检查目录权限或稍后重试"})
+                else:
+                    deleted.append(target)
+        return {"deleted": deleted, "failed": failed}
 
     def remove(self, user_id, project_id, area, path):
         """删除项目中的文件或子目录，禁止单独删除各区域根目录。"""

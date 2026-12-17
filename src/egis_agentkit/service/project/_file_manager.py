@@ -176,6 +176,25 @@ class ProjectFileManager:
             )
             return config.model_dump(by_alias=True)
 
+    async def create_project_folder(self, user, project_id, area, path, name):
+        """创建空目录。文件变更基线只记录普通文件。"""
+        async with self.projects.guard(user, project_id):
+            async with self.locked([project_id]):
+                folder = await asyncio.to_thread(
+                    self.files.create_folder, user.user_id, project_id, area, path, name
+                )
+            return {**folder, "area": area}
+
+    async def delete_project_files(self, user, project_id, area, path, names):
+        async with self.projects.guard(user, project_id):
+            await self.observe_safe(user.user_id, project_id)
+            async with self.locked([project_id]):
+                result = await asyncio.to_thread(
+                    self.files.remove_many, user.user_id, project_id, area, path, names
+                )
+            await self.observe_safe(user.user_id, project_id)
+            return result
+
     async def delete_project_file(self, user, project_id, area, path):
         """先建立基线，删除文件后保存变更。"""
         async with self.projects.guard(user, project_id):

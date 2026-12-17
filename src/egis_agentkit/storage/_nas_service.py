@@ -41,6 +41,8 @@ _OPERATIONS = {
         "update_file",
         "list",
         "list_page",
+        "create_folder",
+        "remove_many",
         "deliver",
         "scan",
         "context_inputs",
@@ -73,6 +75,7 @@ def _request_limit(snapshot, scope, operation):
     elif scope == "project" and operation in {"write", "update_file"}:
         binary = project.upload.max_bytes
     elif scope == "project" and operation in {
+        "remove_many",
         "discover_deliveries",
         "artifact_metadata",
     }:

@@ -135,7 +135,19 @@ async def test_workspace_http_routes_and_project_upload_persist(storage, tmp_pat
         assert second["next_cursor"] is None
         assert (await client.get(url, params={"limit": 0})).status_code == 422
         assert (await client.get(url, params={"limit": 101})).status_code == 422
+        project = f"/manager/projects/{project_id}"
+        folder = {"area": "uploads", "path": "", "name": "资料"}
+        created = await client.post(f"{project}/folders", json=folder)
+        assert created.status_code == 201
+        assert created.json()["path"] == "资料" and created.json()["area"] == "uploads"
+        assert (await client.post(f"{project}/folders", json=folder)).status_code == 409
+        batch = {"area": "uploads", "path": "", "names": ["资料", "task.txt"]}
+        response = await client.post(f"{project}/files/batch-delete", json=batch)
+        assert response.json() == {"deleted": batch["names"], "failed": []}
+        assert (await client.get(url)).json()["items"] == []
         app.dependency_overrides[current_user] = lambda: bob
+        assert (await client.post(f"{project}/folders", json=folder)).status_code == 404
+        assert (await client.post(f"{project}/files/batch-delete", json=batch)).status_code == 404
         assert (
             await client.get(f"/manager/projects/{project_id}/files")
         ).status_code == 404

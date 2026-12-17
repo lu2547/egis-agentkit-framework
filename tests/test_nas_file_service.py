@@ -243,6 +243,11 @@ async def test_workspace_and_project_files_round_trip_over_http(
         ) == {"agent.md": "偏好"}
 
         project.initialize_project("alice", "project-1")
+        scope = ("alice", "project-1", "uploads")
+        assert project.create_folder(*scope, "", "资料")["is_directory"]
+        assert project.remove_many(*scope, "", ["资料"]) == {
+            "deleted": ["资料"], "failed": []
+        }
         content = b"\x00\xff"
         info = project.write(
             "alice", "project-1", "data.bin", content, return_metadata=True

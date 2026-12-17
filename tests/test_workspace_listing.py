@@ -6,9 +6,63 @@ import pytest
 from test_domain import identities
 from test_workspace_service import make_workspace
 
-from egis_agentkit.errors import Forbidden, InvalidRequest
+from egis_agentkit.errors import Conflict, Forbidden, InvalidRequest, NotFound
 from egis_agentkit.storage._directory import PosixDirectory
 from egis_agentkit.storage.project._files import ProjectFileStorage
+
+
+@pytest.mark.parametrize("area", ["uploads", "work", "artifacts"])
+def test_folder_creation_and_batch_delete(tmp_path, area, monkeypatch):
+    files = ProjectFileStorage(tmp_path)
+    files.initialize_project("alice", "p")
+    scope = ("alice", "p", area)
+    folder = files.create_folder(*scope, "", "资料")
+    assert folder["is_directory"] and folder["modified_at"]
+    assert files.create_folder(*scope, "资料", "草稿")["path"] == "资料/草稿"
+    with pytest.raises(Conflict):
+        files.create_folder(*scope, "", "资料")
+    with pytest.raises(NotFound):
+        files.create_folder(*scope, "不存在", "草稿")
+    files.write("alice", "p", "资料/草稿/初稿.md", b"x", area=area)
+    files.write("alice", "p", "资料/旧版.md", b"y", area=area)
+    files.write("alice", "p", "资料/保留.md", b"z", area=area)
+    with pytest.raises(Conflict):
+        files.create_folder(*scope, "资料", "旧版.md")
+    original = files._remove_entry
+
+    def remove(parent, name):
+        if name == "旧版.md":
+            raise PermissionError("internal path")
+        original(parent, name)
+
+    monkeypatch.setattr(files, "_remove_entry", remove)
+    result = files.remove_many(*scope, "资料", ["草稿", "旧版.md", "草稿"])
+    assert result["deleted"] == ["资料/草稿"]
+    assert [item["path"] for item in result["failed"]] == ["资料/旧版.md"]
+    assert "internal path" not in str(result)
+    assert {f["name"] for f in files.list(*scope, "资料")} == {"旧版.md", "保留.md"}
+
+
+def test_folder_actions_validate_every_name_before_deleting(tmp_path):
+    files = ProjectFileStorage(tmp_path)
+    files.initialize_project("alice", "p")
+    scope = ("alice", "p", "uploads")
+    root = files.project_root("alice", "p")
+    (root / "keep").write_bytes(b"data")
+    (root / "link").symlink_to(tmp_path)
+    for name in ["", ".", "..", "../up", "/abs", "a/b", "a\\b", ".work",
+                 ".memory", "ARTIFACTS", ".agentkit-probes"]:
+        with pytest.raises((Forbidden, InvalidRequest)):
+            files.create_folder(*scope, "", name)
+        with pytest.raises((Forbidden, InvalidRequest)):
+            files.remove_many(*scope, "", ["keep", name])
+        assert (root / "keep").read_bytes() == b"data"
+    for parent in ["link", "../", ".work", "artifacts"]:
+        with pytest.raises(Forbidden):
+            files.create_folder(*scope, parent, "new")
+        with pytest.raises(Forbidden):
+            files.remove_many(*scope, parent, ["keep"])
+    assert not (tmp_path / "new").exists()
 
 
 async def test_artifact_browsing_never_waits_for_writer_or_scans(
