@@ -165,6 +165,13 @@ class TeamCollaborationService:
                     ],
                     *retained.values(),
                 ]
+                # 只有输入框手动单选才指定负责人。换人不必删掉原成员及历史。
+                if len(requested) == 1:
+                    data["assignee"] = retained[next(iter(requested))][
+                        "native_agent_id"
+                    ]
+                else:
+                    data.pop("assignee", None)
                 selection = [
                     {
                         "definition_id": identifier,
@@ -260,6 +267,8 @@ class TeamCollaborationService:
                 entry for entry in team.data.members if entry.session_id != worker_id
             ]
         member["status"] = "removed"
+        if binding["collaboration"].get("assignee") == member["native_agent_id"]:
+            binding["collaboration"].pop("assignee")
         key = member["definition_id"] + ":" + member["resource_view_type"]
         for request in binding["collaboration"]["requests"]:
             if request["completed"]:
@@ -309,6 +318,17 @@ def collaborators(binding, *, include_removed=False):
         for member in binding.get("collaboration", {}).get("members", [])
         if include_removed or member["status"] != "removed"
     ]
+
+
+def assigned_collaborator(binding):
+    """按原生成员身份找出本会话手动指定的负责人，不从已入团人数推断。"""
+    target = binding.get("collaboration", {}).get("assignee")
+    if target:
+        return next(
+            (m for m in collaborators(binding) if m["native_agent_id"] == target),
+            None,
+        )
+    return None
 
 
 def team_say_allowed(session, binding):

@@ -6,6 +6,8 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Awaitable, Callable, Mapping, Protocol
 
 from agentscope.app._tool import TeamSay
+from agentscope.event import HintBlockEvent
+from agentscope.message import UserMsg
 from agentscope.middleware import MiddlewareBase
 from agentscope.permission import PermissionBehavior, PermissionDecision
 
@@ -89,8 +91,14 @@ class ToolAccessMiddleware(MiddlewareBase):
             active[:] = [name for name in active if name != _NATIVE_SCHEDULE_GROUP]
 
         invite = None
+        assigned = False
         if self.prepare_collaboration is not None:
-            invite = await self.prepare_collaboration(agent, input_kwargs.get("inputs"))
+            binding = agent.state.middle_context.get("egis_agentkit", {})
+            assigned = bool(binding.get("collaboration", {}).get("assignee"))
+            inputs = input_kwargs.get("inputs")
+            if assigned and inputs:
+                await self._require_team_say(agent)
+            invite = await self.prepare_collaboration(agent, inputs)
         disabled = list(DYNAMIC_TOOLS)
         if invite is None and not self.may_send_team_message():
             disabled.append("TeamSay")
@@ -109,7 +117,25 @@ class ToolAccessMiddleware(MiddlewareBase):
         if invite is not None:
             await agent.toolkit.add_tool(invite)
         async for event in next_handler(**input_kwargs):
+            # 原生运行中追加的用户要求只经过 Steering，不会再触发 on_reply。
+            if (
+                isinstance(event, HintBlockEvent)
+                and event.source == "chat_input_steering"
+                and assigned
+            ):
+                await self._require_team_say(agent)
+                await self.prepare_collaboration(
+                    agent, UserMsg(id=event.block_id, name="user", content=event.hint)
+                )
             yield event
+
+    async def _require_team_say(self, agent):
+        # 指定专家的投递发生在模型工具筛选前，必须先检查当前登记和授权。
+        tool = await agent.toolkit.get_tool("TeamSay")
+        if type(tool) is not TeamSay or id(tool) not in await self._authorized_ids(
+            agent, [tool]
+        ):
+            raise Forbidden("当前会话无法使用 TeamSay 向指定专家发送任务")
 
     async def on_model_call(self, agent, input_kwargs, next_handler):
         request = dict(input_kwargs)

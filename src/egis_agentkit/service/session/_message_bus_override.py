@@ -7,6 +7,7 @@
 """
 
 import asyncio
+import json
 import logging
 from contextlib import (
     AsyncExitStack,
@@ -180,8 +181,22 @@ class SessionMessageBus(EgisMessageBus):
         )
 
     async def queue_push(self, key, payload, *, ttl_secs=None):
-        result = await super().queue_push(key, payload, ttl_secs=ttl_secs)
         scope = session_execution_context.get()
+        parent = scope.binding.get("collaboration_parent_session_id") if scope else None
+        if parent and key == MessageBusKeys.inbox(parent) and isinstance(payload, dict):
+            # 原生提示只带名字。移除再邀请同名专家时，主会话需要区分新旧成员。
+            try:
+                source = json.loads(payload.get("source") or "{}")
+            except (ValueError, TypeError):
+                source = None
+            if isinstance(source, dict) and source.get("label") in (
+                "team",
+                "team_message",
+                "System",
+            ):
+                source["worker_session_id"] = scope.session_id
+                payload = {**payload, "source": json.dumps(source, ensure_ascii=False)}
+        result = await super().queue_push(key, payload, ttl_secs=ttl_secs)
         if scope is not None and key.startswith(MessageBusKeys.inbox("")):
             for member in collaborators(scope.binding):
                 worker = member.get("worker_session_id")

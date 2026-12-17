@@ -11,6 +11,7 @@ from egis_agentkit.core.agent._invite_tool import ExpertInvite
 from egis_agentkit.service._user import UserService
 from egis_agentkit.service.team._candidates import ExpertCandidates
 from egis_agentkit.service.team._collaboration import (
+    assigned_collaborator,
     collaboration_allowed,
     collaborators,
     team_say_allowed,
@@ -30,17 +31,24 @@ def tool_access_callbacks(user, scope, permissions, *, files=None):
             await permissions.require_execution(user, definition, allow_pinned=True)
 
     async def prepare_collaboration(agent, inputs):
-        if files is not None:
+        binding = agent.state.middle_context.get("egis_agentkit", {})
+        assigned = assigned_collaborator(binding)
+        if files is not None and not assigned:
             await stage_skill_invitation(
                 user, scope, agent.state, inputs, permissions, files
             )
         native_create = None
-        if agent.state.middle_context.get("egis_agentkit", {}).get("collaboration"):
+        if binding.get("collaboration"):
             native_create = await agent.toolkit.get_tool("TeamCreate")
+            if native_create is None and assigned and assigned["status"] == "joined":
+                # 本轮开始后 TeamCreate 已卸载，继续使用同一团队的原生消息总线。
+                native_create = await agent.toolkit.get_tool("TeamSay")
             await apply_invitations(
                 user, scope, agent.state, native_create, inputs, permissions
             )
-        if not collaboration_allowed(scope.session_record, scope.root_definition):
+        if assigned or not collaboration_allowed(
+            scope.session_record, scope.root_definition
+        ):
             return None
         catalog = ExpertCandidates(permissions)
 
@@ -104,6 +112,17 @@ def _roster_entry(definition, handle):
 def team_prompt_arguments(scope):
     """从当前已授权的定义读取成员简介，并保留原生 TeamSay 收件人名称。"""
 
+    def assignee():
+        member = assigned_collaborator(scope.binding)
+        if member and member["status"] == "joined":
+            definition = scope.collaborator_definitions[member["native_agent_id"]]
+            return (
+                member["display_name"],
+                definition["agent_name"],
+                member["worker_session_id"],
+            )
+        return None
+
     def invited_members():
         entries = []
         for member in collaborators(scope.binding):
@@ -128,4 +147,5 @@ def team_prompt_arguments(scope):
         "fixed_member": fixed_member,
         "invited_member": bool(scope.binding.get("collaboration_parent_session_id")),
         "invited_members": invited_members,
+        "assignee": assignee,
     }

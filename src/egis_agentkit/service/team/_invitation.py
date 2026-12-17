@@ -15,6 +15,7 @@ from egis_agentkit.core.agent._definition_base import AgentDefinitionBase
 from egis_agentkit.errors import Conflict, Forbidden
 from egis_agentkit.service.project._project_manager import purge_session_bus
 from egis_agentkit.service.team._collaboration import (
+    assigned_collaborator,
     collaboration_allowed,
     collaborators,
     validate_collaborators,
@@ -316,8 +317,20 @@ async def _apply_invitations(
     )
     messages = [m for m in messages if isinstance(m, Msg) and m.role == "user"]
     # 只有真实用户输入能消费邀请，Inbox 唤醒和工具确认恢复不会触发。
-    if not requests or (automatic_request_id is None and not messages):
+    if automatic_request_id is None and not messages:
         return
+    assigned = assigned_collaborator(binding) if automatic_request_id is None else None
+    if assigned:
+        delivered = set(assigned.get("delivered_inputs", []))
+        messages = [message for message in messages if message.id not in delivered]
+        # 单选只有一个待处理请求。已投递的任务或同一消息重新选人时只需完成检查点。
+        if requests and (requests[0].get("delivered") or not messages):
+            requests[0]["completed"] = True
+            await _save(permissions.storage, scope, state)
+            requests = []
+    if not requests:
+        if not assigned or assigned["status"] != "joined" or not messages:
+            return
     if not collaboration_allowed(scope.session_record, scope.root_definition):
         raise Forbidden("只有个人智能体主对话可以邀请专家协作")
     # Begin a fresh authorization boundary for this invitation operation. Native
@@ -346,9 +359,33 @@ async def _apply_invitations(
         agent_id=scope.agent_id,
     )
     prompt = "\n".join(m.get_text_content() or str(m.content) for m in messages)
-    # 先记录原始任务，保证重试继续投递该任务。
+    if not requests:
+        native_id = assigned["native_agent_id"]
+        team = await adapter.get_team(scope.user_id, scope.session_record.team_id)
+        if not team or not any(
+            m.agent_id == native_id and m.session_id == assigned["worker_session_id"]
+            for m in team.data.members
+        ):
+            raise Conflict("指定专家的协作关系已失效，请重新选择专家")
+        handle = _display_name(definitions[native_id]["agent_name"], native_id)
+        _check(await TeamSay(**deps, role="leader")(content=prompt, to=handle))
+        assigned.setdefault("delivered_inputs", []).extend(m.id for m in messages)
+        await _save(storage, scope, state)
+        return
+
+    # 正文与消息 ID 一起保存。首次派单失败后，重试时只拼接真正新增的要求。
     for request in requests:
-        request.setdefault("prompt", prompt)
+        if not assigned:
+            request.setdefault("prompt", prompt)
+            continue
+        ids = request.setdefault("input_ids", [])
+        extra = [m for m in messages if m.id not in ids]
+        if extra:
+            addition = "\n".join(m.get_text_content() or str(m.content) for m in extra)
+            request["prompt"] = "\n".join(
+                filter(None, [request.get("prompt"), addition])
+            )
+            ids.extend(m.id for m in extra)
     await _save(storage, scope, state)
     parent = scope.session_record
     if parent.team_id is None:
@@ -387,6 +424,11 @@ async def _apply_invitations(
                 ),
                 None,
             )
+            if member is assigned:
+                prompt = (
+                    "用户指定你独立完成以下完整任务。用 TeamSay 向组长发送可直接展示给用户的"
+                    "结果、必要的澄清问题或无法完成的原因。用户原话：\n" + prompt
+                )
             if existing:
                 # 入团先于 Inbox 投递。缺少投递检查点时重新发送原任务。
                 _check(
@@ -416,10 +458,12 @@ async def _apply_invitations(
                 adapter.created_sessions = []
                 try:
                     first_task = prompt
-                    if request.get("source") != "agent_invite":
+                    if (
+                        member is not assigned
+                        and request.get("source") != "agent_invite"
+                    ):
                         first_task = (
-                            "请处理以下需求中与你专长相关的部分。用户原话：\n"
-                            + prompt
+                            "请处理以下需求中与你专长相关的部分。用户原话：\n" + prompt
                         )
                     _check(
                         await AgentInvite(**deps, invitable_pool=[record])(
@@ -443,11 +487,15 @@ async def _apply_invitations(
                     status="joined", worker_session_id=adapter.created_sessions[0]
                 )
             request.setdefault("delivered", []).append(key)
+            if member is assigned:
+                member.setdefault("delivered_inputs", []).extend(request["input_ids"])
+                request["completed"] = True
             await _save(storage, scope, state)
             progress = getattr(
                 native_create._message_bus, "collaborator_progress", None
             )
             if progress is not None:
                 await progress.dispatched(scope.session_id, member)
-        request["completed"] = True
-        await _save(storage, scope, state)
+        if not request["completed"]:
+            request["completed"] = True
+            await _save(storage, scope, state)

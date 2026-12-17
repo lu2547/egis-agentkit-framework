@@ -6,15 +6,13 @@ import json
 import socket
 from contextlib import asynccontextmanager, closing
 from pathlib import Path
-from uuid import uuid4
 
 import httpx
 import pytest
 import uvicorn
 from agentscope.app._service import _chat
 from agentscope.formatter import OpenAIChatFormatter
-from agentscope.message import TextBlock, ToolCallBlock
-from agentscope.model import ChatModelBase, ChatResponse
+from agentscope.model import ChatModelBase
 from egis_agentkit_app.bootstrap import build_app
 from identity_helpers import configure_test_issuer, signed_token
 from runtime_helpers import stub_sandbox_provider
@@ -80,31 +78,12 @@ async def test_finance_through_native_chat_invite_and_teamsay(
     monkeypatch.setenv("EGIS_REMOTE_AGENT_FINANCE_CALLBACK_SECRET", "finance-callback-secret-32-characters")
     monkeypatch.setenv("FINANCE_CALLBACK_DELIVERIES", "2")
     monkeypatch.setenv("FINANCE_WORK_DELAY", "0.05")
-    recipient = None
-    seen_reports = set()
 
     class LeaderModel(ChatModelBase):
         formatter = OpenAIChatFormatter()
 
         async def __call__(self, messages, tools=None, tool_choice=None):
-            for message in messages:
-                for hint in message.get_content_blocks("hint"):
-                    if "三笔报销共 250 元。" in str(hint.hint):
-                        seen_reports.add(hint.id)
-            if messages[-1].get_text_content() == "请组长追问":
-                return ChatResponse(
-                    is_last=True,
-                    content=[
-                        ToolCallBlock(
-                            id=uuid4().hex,
-                            name="TeamSay",
-                            input=json.dumps(
-                                {"to": recipient, "content": "刚才的合计是多少？"}
-                            ),
-                        )
-                    ],
-                )
-            return ChatResponse(is_last=True, content=[TextBlock(text="组长已处理")])
+            pytest.fail("手动单选专家的主会话不应调用模型执行或改写专家的任务")
 
     async def get_model(*args):
         return LeaderModel(None, "leader-test", LeaderModel.Parameters(), stream=False)
@@ -214,15 +193,10 @@ async def test_finance_through_native_chat_invite_and_teamsay(
 
                 member = await eventually(team_member)
                 await eventually(lambda: answers(member.session_id, 1))
-                recipient = registration["agent_name"] + "@" + member.agent_id[:8]
-
-                async def reports(expected):
-                    return len(seen_reports) >= expected
-
-                await eventually(lambda: reports(1))
+                await eventually(lambda: answers(leader["session_id"], 1))
 
                 async def leader_idle():
-                    # 模型已收到报告不代表回复已结束；等待原生运行状态释放后再发送下一轮。
+                    # 报告已写入不代表会话锁已释放；等待原生运行状态释放后再发送下一轮。
                     response = await client.get(
                         f"/sessions/{leader['session_id']}/messages",
                         params={"agent_id": leader["agent_id"]},
@@ -231,9 +205,9 @@ async def test_finance_through_native_chat_invite_and_teamsay(
                     return not response.json()["is_running"]
 
                 await eventually(leader_idle)
-                await chat(leader, "请组长追问")
+                await chat(leader, "刚才的合计是多少？")
                 await eventually(lambda: answers(member.session_id, 2))
-                await eventually(lambda: reports(2))
+                await eventually(lambda: answers(leader["session_id"], 2))
 
                 async with storage.engine.connect() as conn:
                     rows = (await conn.execute(select(remote_agent_runs))).mappings().all()
