@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 from test_domain import expert, identities
 
-from egis_agentkit.client.nacos._settings import AccessConfig
+from egis_agentkit.client.nacos._settings import AccessConfig, ProjectConfig
 from egis_agentkit.errors import AgentKitError, Conflict, Forbidden, NotFound
 from egis_agentkit.service.agent._agent_manager import AgentManager
 from egis_agentkit.service.project._document_preview import DocumentPreviewService
@@ -17,7 +17,7 @@ from egis_agentkit.service.session._session import SessionService
 from egis_agentkit.storage.project._files import ProjectFileStorage
 
 
-def make_workspace(storage, root, *, max_bytes=1024):
+def make_workspace(storage, root, *, max_bytes=1024, history=False):
     module = "egis_agentkit.service.project._file_manager"
     assert util.find_spec(module) is not None, "Workspace use cases belong in Framework"
     files = ProjectFileStorage(root, max_bytes=max_bytes)
@@ -27,6 +27,11 @@ def make_workspace(storage, root, *, max_bytes=1024):
     workspace = import_module(module).ProjectFileManager(
         storage, root, files=files, projects=projects, sessions=tasks, preview=preview
     )
+    if history:
+        project = ProjectConfig.model_validate(
+            {"upload": {"maxBytes": max_bytes}, "changes": {"enabled": True}}
+        )
+        workspace.config = SimpleNamespace(snapshot=SimpleNamespace(project=project))
     return SimpleNamespace(
         workspace=workspace,
         files=files,
@@ -43,7 +48,7 @@ async def test_project_editor_save_rejects_stale_content_and_other_users(
 ):
     """编辑保存只能替换所属项目的当前文件，冲突不能丢弃新内容。"""
     _, _, alice, bob = await identities(storage)
-    svc = make_workspace(storage, tmp_path)
+    svc = make_workspace(storage, tmp_path, history=True)
     project = await svc.projects.create(alice, "编辑测试")
     pid = project["id"]
     await svc.workspace.upload_project_file(alice, pid, "book.xlsx", b"original")
@@ -75,7 +80,7 @@ async def test_project_editor_save_rejects_stale_content_and_other_users(
 @pytest.mark.asyncio
 async def test_project_files_and_durable_changes(storage, tmp_path):
     _, _, alice, _ = await identities(storage)
-    svc = make_workspace(storage, tmp_path)
+    svc = make_workspace(storage, tmp_path, history=True)
     definition = await AgentManager(storage).add_definition(alice, expert())
     task = await svc.tasks.add_session(alice, definition["id"], "private")
     pid = task["project_id"]

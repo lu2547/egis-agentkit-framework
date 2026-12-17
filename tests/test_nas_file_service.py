@@ -90,6 +90,21 @@ async def test_legacy_nas_discovery_keeps_work_files_private(client, tmp_path):
     assert [item["path"] for item in artifacts] == ["deck.pptx"]
 
 
+async def test_folder_page_is_bounded_on_nas_host(client, tmp_path):
+    files = ProjectFileStorage(tmp_path)
+    for name in ("一", "二"):
+        files.write("alice", "pid", f"docs/{name}.md", b"text")
+    params = dict(user_id="alice", project_id="pid", area="work", path="docs", limit=1)
+    url = "/v1/nas/project/list_page"
+    first = await client.post(url, json=params)
+    assert first.status_code == 200
+    assert [f["name"] for f in first.json()["items"]] == ["一.md"]
+    second = await client.post(url, json={**params, "cursor": first.json()["next_cursor"]})
+    assert [f["name"] for f in second.json()["items"]] == ["二.md"]
+    assert second.json()["next_cursor"] is None
+    assert (await client.post(url, json={**params, "limit": 10000})).status_code >= 400
+
+
 async def test_rejects_unlisted_storage_helper(client):
     response = await client.post(
         "/v1/nas/workspace/_read_root",

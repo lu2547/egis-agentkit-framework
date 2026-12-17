@@ -73,7 +73,9 @@ async def test_baseline_same_size_delete_and_symlink_isolation(storage, tmp_path
 async def test_failed_scan_preserves_baseline_and_reports_error(
     storage, tmp_path, monkeypatch
 ):
-    service = ProjectFileManager(storage, tmp_path)
+    from test_workspace_service import make_workspace
+
+    service = make_workspace(storage, tmp_path, history=True).workspace
     _, _, alice, _ = await identities(storage)
     project_id = (await ProjectManager(storage, tmp_path).create(alice, "Project"))[
         "id"

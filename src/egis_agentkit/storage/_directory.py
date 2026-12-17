@@ -38,6 +38,18 @@ class PosixDirectory:
     def list(self):
         return os.listdir(self.fd)
 
+    def typed_names(self):
+        """优先使用 readdir 返回的类型，缺少类型信息时才由系统查询。"""
+        with os.scandir(self.fd) as entries:
+            for entry in entries:
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        yield True, entry.name
+                    elif entry.is_file(follow_symlinks=False):
+                        yield False, entry.name
+                except FileNotFoundError:
+                    continue
+
     def utf8_names(self):
         """API paths must be representable as UTF-8. Cleanup still uses raw list()."""
         for name in self.list():

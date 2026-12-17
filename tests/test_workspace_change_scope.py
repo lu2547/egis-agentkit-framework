@@ -112,7 +112,7 @@ async def test_native_tool_offload_cannot_cancel_change_recording_after_terminal
             pass
 
         @asynccontextmanager
-        async def track_changes(self, *args):
+        async def track_changes(self, *args, check_progress=False):
             try:
                 yield
             finally:

@@ -259,7 +259,7 @@ async def test_controllers_use_named_services_and_preserve_file_http_contract(
     storage, tmp_path
 ):
     _, _, alice, bob = await identities(storage)
-    svc = make_workspace(storage, tmp_path, max_bytes=32)
+    svc = make_workspace(storage, tmp_path, max_bytes=32, history=True)
     agents = AgentManager(storage)
     definition = await agents.add_definition(alice, expert())
     task = await svc.tasks.add_session(alice, definition["id"], "private")

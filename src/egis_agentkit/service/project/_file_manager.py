@@ -8,6 +8,7 @@
 
 import asyncio
 import hashlib
+import json
 import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -77,15 +78,30 @@ class ProjectFileManager:
     async def project_file_changes(self, user, project_id, cursor=None, limit=None):
         """观察所属项目后返回文件变更页。"""
         async with self.projects.guard(user, project_id):
+            if not self._change_settings().enabled:
+                raise Forbidden("工作空间变更功能已暂停")
             await self.observe_safe(user.user_id, project_id)
             return await self.list_changes(project_id, cursor, limit)
 
     async def list_project_files(
-        self, user, project_id, area="uploads", path="", recursive=False
+        self, user, project_id, area="uploads", path="", recursive=False, *,
+        limit=None, cursor=None,
     ):
+        """只读浏览不刷新指纹，避免等待同项目写工具持有的文件锁。"""
+        if recursive and (limit is not None or cursor is not None):
+            raise InvalidRequest("递归文件列表不支持目录分页")
         async with self.projects.guard(user, project_id):
-            if area == "artifacts":
-                await self.observe_safe(user.user_id, project_id)
+            if limit is not None or cursor is not None:
+                page = await asyncio.to_thread(
+                    self.files.list_page, user.user_id, project_id, area, path,
+                    limit=50 if limit is None else limit, cursor=cursor,
+                )
+                return {
+                    "items": [dict(item, area=area) for item in page["items"]],
+                    "next_cursor": page["next_cursor"],
+                    "area": area,
+                    "path": path,
+                }
             items = await asyncio.to_thread(
                 self.files.list,
                 user.user_id,
@@ -163,12 +179,14 @@ class ProjectFileManager:
     async def delete_project_file(self, user, project_id, area, path):
         """先建立基线，删除文件后保存变更。"""
         async with self.projects.guard(user, project_id):
-            await self.observe(user.user_id, project_id)
+            if self._change_settings().enabled:
+                await self.observe(user.user_id, project_id)
             async with self.locked([project_id]):
                 await asyncio.to_thread(
                     self.files.remove, user.user_id, project_id, area, path
                 )
-            await self.observe(user.user_id, project_id)
+            if self._change_settings().enabled:
+                await self.observe(user.user_id, project_id)
 
     async def upload_project_file(
         self,
@@ -251,6 +269,8 @@ class ProjectFileManager:
         session_id=None,
         reply_id=None,
         allow_partial=False,
+        artifacts_only=False,
+        keep_history=True,
     ):
         """保存同一范围的前后指纹；全项目超限时仍可单独核对本轮交付。"""
         if before is None:
@@ -259,7 +279,6 @@ class ProjectFileManager:
                 return None
             previous = state["fingerprints"]
             initialized, has_error = state["initialized"], state["has_error"]
-            artifacts_only = False
         else:
             previous, artifacts_only = before
             initialized, has_error = True, False
@@ -278,7 +297,13 @@ class ProjectFileManager:
             current = await asyncio.to_thread(
                 self.files.scan, user_id, project_id, limits, artifacts_only=True
             )
-            # 未扫描的输入与工作文件必须保留原指纹。
+        # 关闭历史时，Shell 仍需临时比较完整快照来区分实际写入和原地空转。
+        # 只持久化交付所需的产物指纹与归属，排除输入文件和 .work。
+        snapshot = current, artifacts_only
+        if artifacts_only or not keep_history:
+            current = {
+                key: value for key, value in current.items() if key[0] == "artifacts"
+            }
             previous = {
                 key: value for key, value in previous.items() if key[0] == "artifacts"
             }
@@ -296,23 +321,28 @@ class ProjectFileManager:
             current,
             changes,
             previous=previous,
-            initialized=initialized or artifacts_only,
-            has_error=has_error and not artifacts_only,
+            initialized=initialized or artifacts_only or not keep_history,
+            has_error=has_error and not artifacts_only and keep_history,
         )
         if error is not None:
             await workspace.record_scan_error(user_id, project_id, error)
-        return current, artifacts_only
+        return snapshot
 
     @asynccontextmanager
-    async def track_changes(self, user_id, project_id, session_id, reply_id):
+    async def track_changes(
+        self, user_id, project_id, session_id, reply_id, *, check_progress=False
+    ):
         """锁内记录工具实际新增、修改、删除的文件及所属会话；此时不生成产物清单。"""
         settings = self.config.snapshot.project if self.config else None
         limits = settings.scan if settings else ProjectScanConfig()
+        keep_history = self._change_settings().enabled
         failure = None
         async with self.locked([project_id]) as workspace:
             try:
                 before = await self._observe_locked(
-                    workspace, user_id, project_id, limits, allow_partial=True
+                    workspace, user_id, project_id, limits, allow_partial=True,
+                    keep_history=keep_history,
+                    artifacts_only=not keep_history and not check_progress,
                 )
             except Exception:
                 logging.getLogger(__name__).exception(
@@ -334,6 +364,7 @@ class ProjectFileManager:
                             project_id,
                             limits,
                             before=before,
+                            keep_history=keep_history,
                             session_id=session_id,
                             reply_id=reply_id,
                             allow_partial=True,
@@ -384,7 +415,8 @@ class ProjectFileManager:
         try:
             async with self.locked([project_id]) as workspace:
                 snapshot = await self._observe_locked(
-                    workspace, user_id, project_id, limits, allow_partial=True
+                    workspace, user_id, project_id, limits, allow_partial=True,
+                    artifacts_only=not self._change_settings().enabled,
                 )
                 if snapshot is not None:
                     await workspace.collect_reply_artifacts(
@@ -417,6 +449,8 @@ class ProjectFileManager:
             await self._observe_locked(workspace, user_id, project_id, limits)
 
     async def observe_safe(self, user_id, project_id):
+        if not self._change_settings().enabled:
+            return
         try:
             await self.observe(user_id, project_id)
         except Exception as exc:
@@ -472,11 +506,31 @@ class ProjectFileManager:
         finally:
             await self.observe_safe(scope.user_id, scope.project_id)
 
+    @staticmethod
+    async def _read_only_shell(agent, call):
+        """仅使用原生工具确认过的只读语义，未知命令仍按可能写入处理。"""
+        if not getattr(call, "input", None):
+            return False
+        try:
+            args = json.loads(call.input)
+        except (TypeError, ValueError):
+            return False
+        if not isinstance(args, dict) or not isinstance(args.get("command"), str):
+            return False
+        tool = await agent.toolkit.get_tool(call.name)
+        return tool is not None and await tool.check_read_only(args)
+
     async def on_acting(self, scope, agent, input_kwargs, next_handler):
         """在实际写文件的工具执行期间记录归属，先提交事务再发送最终结果。"""
         # 1. 非写入工具直接放行，团队消息等等待不能持有项目文件锁。
         tool = input_kwargs.get("tool_call")
-        if tool is None or tool.name not in self._change_settings().writing_tools:
+        settings = self._change_settings()
+        shell = tool is not None and tool.name in ("Bash", "PowerShell")
+        if (
+            tool is None
+            or tool.name not in settings.writing_tools
+            or (not settings.enabled and shell and await self._read_only_shell(agent, tool))
+        ):
             async for event in next_handler(**input_kwargs):
                 yield event
             return
@@ -488,6 +542,7 @@ class ProjectFileManager:
                 scope.project_id,
                 scope.session_id,
                 agent.state.reply_id,
+                check_progress=shell,
             ) as observation:
                 async for event in next_handler(**input_kwargs):
                     # 原生卸载层收到 ToolResponse 会取消尾部任务；先完成变更事务。

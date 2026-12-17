@@ -168,6 +168,7 @@ agentkit:
       maxFiles: 50
       maxDirectories: 200
     changes:
+      enabled: false  # 暂停工作空间变更历史，保留回复产物归属及工具防循环检查
       defaultPageSize: 50
       maxPageSize: 100
       writingTools: [Write, Edit, Bash, PowerShell, CreateDemoReport]

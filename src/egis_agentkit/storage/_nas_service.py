@@ -40,6 +40,7 @@ _OPERATIONS = {
         "write",
         "update_file",
         "list",
+        "list_page",
         "deliver",
         "scan",
         "context_inputs",

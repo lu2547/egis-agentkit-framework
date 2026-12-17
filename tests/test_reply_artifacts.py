@@ -118,7 +118,7 @@ async def test_final_edit_survives_scratch_scan_limit(
     svc = make_workspace(storage, tmp_path)
     pid = (await svc.projects.create(alice, "PPT"))["id"]
     config = ProjectConfig.model_validate(
-        {"upload": {"maxBytes": 1024}, "scan": {"maxTotalBytes": 32}}
+        {"upload": {"maxBytes": 1024}, "scan": {"maxTotalBytes": 32}, "changes": {"enabled": True}}
     )
     svc.workspace.config = SimpleNamespace(snapshot=SimpleNamespace(project=config))
     svc.files.write("alice", pid, "input.pptx", b"input", area="uploads")

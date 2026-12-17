@@ -580,6 +580,7 @@ class ProjectDownloadConfig(ConfigModel):
 
 
 class ProjectChangesConfig(PaginationConfig):
+    enabled: bool = False
     writing_tools: list[NonEmptyString] = Field(
         default_factory=lambda: [
             "Write",

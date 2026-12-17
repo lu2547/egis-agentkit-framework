@@ -628,7 +628,7 @@ class Changes:
         self.observations.append((user_id, project_id, discover))
 
     @asynccontextmanager
-    async def track_changes(self, user_id, project_id, session_id, reply_id):
+    async def track_changes(self, user_id, project_id, session_id, reply_id, *, check_progress=False):
         self.deliveries.append((user_id, project_id, session_id, reply_id))
         yield
 

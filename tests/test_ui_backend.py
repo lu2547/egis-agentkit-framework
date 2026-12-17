@@ -1,6 +1,7 @@
 import pytest
-from redis_helpers import redis_buses as redis_buses, redis_config as redis_config
 from agentscope.app.message_bus import MessageBusKeys
+from redis_helpers import redis_buses as redis_buses
+from redis_helpers import redis_config as redis_config
 from test_domain import expert, identities
 
 from egis_agentkit.errors import Conflict, Forbidden
@@ -82,11 +83,8 @@ async def test_workspace_http_routes_and_project_upload_persist(storage, tmp_pat
         )
         assert project_upload.status_code == 201
         history = await client.get(f"/manager/projects/{project_id}/file-changes")
-        assert history.status_code == 200
-        assert [
-            (item["path"], item["change_type"]) for item in history.json()["items"]
-        ] == [("task.txt", "created")]
-        assert history.json()["items"][0]["area"] == "uploads"
+        assert history.status_code == 403
+        assert "变更" in history.text
         assert project_upload.json()["area"] == "uploads"
         assert (
             await client.get(
@@ -128,6 +126,15 @@ async def test_workspace_http_routes_and_project_upload_persist(storage, tmp_pat
             ("report.md", "artifacts"),
         ]
         assert all(not item["is_directory"] for item in nested.json()["items"])
+        url = f"/manager/projects/{project_id}/files"
+        params = {"area": "artifacts", "limit": 1}
+        first = (await client.get(url, params=params)).json()
+        assert [item["path"] for item in first["items"]] == ["nested"]
+        second = (await client.get(url, params={**params, "cursor": first["next_cursor"]})).json()
+        assert [item["path"] for item in second["items"]] == ["report.md"]
+        assert second["next_cursor"] is None
+        assert (await client.get(url, params={"limit": 0})).status_code == 422
+        assert (await client.get(url, params={"limit": 101})).status_code == 422
         app.dependency_overrides[current_user] = lambda: bob
         assert (
             await client.get(f"/manager/projects/{project_id}/files")
@@ -145,7 +152,6 @@ async def test_workspace_http_routes_and_project_upload_persist(storage, tmp_pat
 
 @pytest.mark.asyncio
 async def test_team_delete_rejects_member_run_then_cascades(storage, tmp_path, redis_buses):
-    from egis_agentkit.core.message_bus import EgisMessageBus
     from egis_agentkit.service.team._definition import TeamDefinition
 
     _, _, alice, _ = await identities(storage)

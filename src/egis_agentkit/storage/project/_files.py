@@ -17,7 +17,7 @@ from egis_agentkit.client.nacos._settings import (
     ProjectDeliveryConfig,
     ProjectScanConfig,
 )
-from egis_agentkit.errors import Conflict, Forbidden, NotFound
+from egis_agentkit.errors import Conflict, Forbidden, InvalidRequest, NotFound
 from egis_agentkit.storage._directory import is_link
 from egis_agentkit.storage._files import FileStorage
 
@@ -358,6 +358,56 @@ class ProjectFileStorage(FileStorage):
             for item in self._list_root(root, path, ignored_root=ignored)
             if item["name"].casefold() != self.PROBE_DIRECTORY
         ]
+
+    def list_page(self, user_id, project_id, area, path="", *, limit, cursor=None):
+        """单层列表按目录优先、名称升序翻页。游标只参与排序，不能作为路径使用。"""
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise InvalidRequest("目录每页条数应为 1 到 100")
+        if cursor is not None and (
+            not isinstance(cursor, str)
+            or not cursor.startswith(("d:", "f:"))
+            or len(cursor) <= 2
+            or "/" in cursor
+        ):
+            raise InvalidRequest("无效的目录游标")
+        root = self.area_root(user_id, project_id, area)
+        parts = self._area_parts(area, path)
+        if self._nas is not None:
+            return self._nas.call(
+                "project", "list_page", user_id=user_id, project_id=project_id,
+                area=area, path=path, limit=limit, cursor=cursor,
+            )
+        ignored = {self.PROBE_DIRECTORY}
+        if area == "uploads" and not parts:
+            ignored.update(self.RESERVED)
+        items = []
+        last = None
+        try:
+            with self.open_directory(root, parts) as directory:
+                # 只为当前页和一条预读记录获取大小与修改时间。
+                keys = []
+                for is_dir, name in directory.typed_names():
+                    if name.casefold() in ignored:
+                        continue
+                    try:
+                        name.encode("utf-8")
+                    except UnicodeEncodeError:
+                        continue
+                    key = ("d:" if is_dir else "f:") + name
+                    if cursor is None or key > cursor:
+                        keys.append(key)
+                keys.sort()
+                for key in keys:
+                    item = self._directory_item(directory, parts, key[2:])
+                    if item is None or item["is_directory"] != key.startswith("d:"):
+                        continue
+                    if len(items) == limit:
+                        return {"items": items, "next_cursor": last}
+                    items.append(item)
+                    last = key
+        except NotFound:
+            pass
+        return {"items": items, "next_cursor": None}
 
     def artifact_metadata(self, user_id, project_id, paths):
         """只查看已关联的交付路径，不遍历其他产物或读取文件内容。"""

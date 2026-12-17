@@ -440,6 +440,23 @@ class FileStorage:
                 raise
             return root.joinpath(*parts[:-1], name)
 
+    @staticmethod
+    def _directory_item(directory, parts, name):
+        # 浏览时工具仍可修改目录，忽略刚被移走或替换为链接的条目。
+        try:
+            info = directory.stat(name)
+        except FileNotFoundError:
+            return None
+        if is_link(info) or not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
+            return None
+        return {
+            "name": name,
+            "path": "/".join([*parts, name]),
+            "is_directory": stat.S_ISDIR(info.st_mode),
+            "size": info.st_size,
+            "modified_at": datetime.fromtimestamp(info.st_mtime, timezone.utc).isoformat(),
+        }
+
     def _list_root(self, root, path, *, ignored_root=()):
         parts = self._parts(path)
         try:
@@ -448,22 +465,9 @@ class FileStorage:
                 for name in directory.utf8_names():
                     if not parts and name.casefold() in ignored_root:
                         continue
-                    info = directory.stat(name)
-                    if is_link(info) or not (
-                        stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)
-                    ):
-                        continue
-                    result.append(
-                        {
-                            "name": name,
-                            "path": "/".join([*parts, name]),
-                            "is_directory": stat.S_ISDIR(info.st_mode),
-                            "size": info.st_size,
-                            "modified_at": datetime.fromtimestamp(
-                                info.st_mtime, timezone.utc
-                            ).isoformat(),
-                        }
-                    )
+                    item = self._directory_item(directory, parts, name)
+                    if item is not None:
+                        result.append(item)
         except NotFound:
             return []
         return sorted(result, key=lambda r: (not r["is_directory"], r["name"]))

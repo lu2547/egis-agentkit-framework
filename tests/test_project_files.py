@@ -36,6 +36,9 @@ def test_remote_project_files_use_nas_for_data_and_metadata(tmp_path):
         "modified_at": metadata["modified_at"],
     }
     assert isinstance(metadata["modified_at"], float)
+    page = remote.list_page("alice", "project", "uploads", "nested", limit=1)
+    assert [item["path"] for item in page["items"]] == ["nested/input.txt"]
+    assert page["next_cursor"] is None
     assert remote.context_inputs("alice", "project") == [
         str(local.project_root("alice", "project") / "nested/input.txt")
     ]
