@@ -22,6 +22,7 @@ from egis_agentkit.client.nacos._settings import (
     ProjectScanConfig,
     ProjectWorkbookConfig,
 )
+from egis_agentkit.core.agent._tool_progress import record_project_change
 from egis_agentkit.errors import Conflict, Forbidden, InvalidRequest
 from egis_agentkit.service.project._document_preview import DocumentPreviewService
 from egis_agentkit.service.project._project_manager import ProjectManager
@@ -318,15 +319,16 @@ class ProjectFileManager:
                     "Could not snapshot session file changes"
                 )
                 before = None
+            observation = {}
             try:
-                yield
+                yield observation
             except BaseException as exc:
                 # 记录已写入的文件后，将工具执行的失败或取消传回调用方。
                 failure = exc
             finally:
                 if before is not None:
                     try:
-                        await self._observe_locked(
+                        after = await self._observe_locked(
                             workspace,
                             user_id,
                             project_id,
@@ -336,6 +338,9 @@ class ProjectFileManager:
                             reply_id=reply_id,
                             allow_partial=True,
                         )
+                        # A partial scan only covers artifacts, not working files.
+                        if after is not None and not before[1] and not after[1]:
+                            observation["changed"] = before[0] != after[0]
                     except Exception:
                         logging.getLogger(__name__).exception(
                             "Could not record session file changes"
@@ -483,7 +488,7 @@ class ProjectFileManager:
                 scope.project_id,
                 scope.session_id,
                 agent.state.reply_id,
-            ):
+            ) as observation:
                 async for event in next_handler(**input_kwargs):
                     # 原生卸载层收到 ToolResponse 会取消尾部任务；先完成变更事务。
                     if isinstance(event, ToolResponse):
@@ -493,6 +498,8 @@ class ProjectFileManager:
         finally:
             await self.observe_safe(scope.user_id, scope.project_id)
         if response is not None:
+            if observation and "changed" in observation:
+                record_project_change(agent.state, response.id, observation["changed"])
             yield response
 
     def context_inputs(self, user_id, project_id):

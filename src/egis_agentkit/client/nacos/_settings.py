@@ -153,6 +153,10 @@ class ToolLoopConfig(ConfigModel):
     history_size: PositiveInt = 30
     warning_limit: PositiveInt = 10
     repeat_limit: PositiveInt = 10
+    empty_read_warning_limit: PositiveInt = 3
+    empty_read_limit: PositiveInt = 5
+    same_result_warning_limit: PositiveInt = 5
+    unchanged_write_limit: PositiveInt = 5
     alternation_limit: Annotated[int, Field(strict=True, ge=4)] = 20
     poll_limit: PositiveInt = 20
     poll_stall_seconds: Seconds = 60
@@ -167,6 +171,10 @@ class ToolLoopConfig(ConfigModel):
         if self.history_size < max(
             self.warning_limit,
             self.repeat_limit,
+            self.empty_read_warning_limit,
+            self.empty_read_limit,
+            self.same_result_warning_limit,
+            self.unchanged_write_limit,
             self.alternation_limit,
             self.poll_limit,
             self.terminal_error_limit,

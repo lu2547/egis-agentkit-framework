@@ -124,6 +124,10 @@ def test_nacos_thresholds_are_positive_and_guard_cannot_be_disabled():
         {"enabled": False},
         {"repeatLimit": 0},
         {"repeatLimit": 31, "historySize": 30},
+        {"emptyReadLimit": 31},
+        {"emptyReadWarningLimit": 0},
+        {"sameResultWarningLimit": 31},
+        {"unchangedWriteLimit": 0},
     ):
         with pytest.raises(ValidationError):
             AgentConfig.model_validate({"toolLoop": invalid})
@@ -383,3 +387,230 @@ async def test_rotation_through_unchanged_read_images_breaks_before_next_known_p
     results = [e for e in await run(agent) if isinstance(e, ToolResultEndEvent)]
     assert [r.state for r in results] == ["success"] * 12 + ["interrupted"]
     assert results[-1].metadata["tool_loop"]["detector"] == "image_review_no_progress"
+
+
+async def run_native(tool, calls, *, settings=None, files=None, outer=False):
+    from agentscope.permission import PermissionMode
+
+    from egis_agentkit.middleware.agent._tool_loop import ToolLoopMiddleware
+
+    prompts = []
+
+    class RecordingModel(ScriptedModel):
+        async def __call__(self, messages, tools=None, tool_choice=None):
+            prompts.append(str(messages))
+            return await super().__call__(messages, tools, tool_choice)
+
+    config = AgentConfig.model_validate({"toolLoop": settings or {}})
+    middlewares = [ToolLoopMiddleware(config.tool_loop)]
+    if files:
+        middlewares.insert(0 if outer else 1, files)
+    agent = Agent(
+        name="native",
+        system_prompt="test",
+        model=RecordingModel([json.dumps(args) for args in calls], tool.name),
+        toolkit=Toolkit(tools=[tool]),
+        middlewares=middlewares,
+    )
+    agent.state.permission_context.mode = PermissionMode.BYPASS
+    events = await run(agent)
+    results = [e for e in events if isinstance(e, ToolResultEndEvent)]
+    return results, prompts, events[-1].finished_reason
+
+
+async def test_empty_windows_warn_then_block_only_the_exhausted_source(tmp_path):
+    from agentscope.tool import Bash
+
+    (tmp_path / "input").write_text("match\n" + "line\n" * 100)
+    bash = Bash(cwd=tmp_path)
+    calls = [
+        {
+            "command": f"grep -A 60 match input | sed -n '{i},{i + 6}p'",
+            "description": f"window {i}",
+        }
+        for i in range(62, 74, 2)
+    ]
+    assert not await bash.check_read_only(calls[0])
+    results, prompts, end = await run_native(
+        bash, [*calls, {"command": "head -n 1 input"}]
+    )
+    assert "连续 3 次空读" in prompts[3] and "连续 3 次空读" not in prompts[2]
+    assert [r.state for r in results] == ["success"] * 5 + ["error", "success"]
+    assert results[5].metadata["tool_loop"]["detector"] == "empty_read"
+    assert end == "completed"
+    assert not await bash.check_read_only(calls[0])
+
+
+async def test_repeating_a_blocked_read_cannot_spin_on_the_denial(tmp_path):
+    from agentscope.tool import Read
+
+    path = tmp_path / "empty"
+    path.write_text("")
+    results, _, end = await run_native(
+        Read(),
+        [{"file_path": str(path), "offset": i} for i in range(1, 13)],
+        settings={"emptyReadWarningLimit": 1, "emptyReadLimit": 2},
+    )
+    assert [r.state for r in results] == ["success"] * 2 + ["error", "interrupted"]
+    assert end == "error"
+
+
+@pytest.mark.parametrize("command", ["head -n 1 input", 'sed -n "{i}p" input'])
+async def test_same_text_across_windows_and_description_only_repeats(tmp_path, command):
+    from agentscope.tool import Bash
+
+    (tmp_path / "input").write_text("line\n" * 30)
+    calls = [
+        {"command": command.format(i=i), "description": f"read {i}"}
+        for i in range(1, 13)
+    ]
+    results, prompts, end = await run_native(Bash(cwd=tmp_path), calls)
+    assert "连续 5 次读到相同内容" in prompts[5]
+    assert len(results) == 11 and results[-1].state == "interrupted"
+    assert end == "error"
+
+
+async def test_new_source_changed_output_and_writes_are_not_empty_read_loops(tmp_path):
+    from agentscope.tool import Bash
+
+    (tmp_path / "input").write_text("".join(f"{i}\n" for i in range(20)))
+    for i in range(12):
+        (tmp_path / f"empty{i}").write_text("")
+    commands = [
+        *(f"sed -n '{i}p' input" for i in range(1, 13)),
+        *(f"sed -n '1,2p' empty{i}" for i in range(12)),
+        *("sed -n '1p' input >> output" for _ in range(12)),
+        *("sed -n '40p' input" for _ in range(4)),
+        "sed -n '1p' input",
+        *("sed -n '50p' input" for _ in range(4)),
+    ]
+    results, _, end = await run_native(
+        Bash(cwd=tmp_path), [{"command": c} for c in commands]
+    )
+    assert len(results) == len(commands) and all(r.state == "success" for r in results)
+    assert (tmp_path / "output").read_text() == "0\n" * 12
+    assert end == "completed"
+
+
+@pytest.mark.parametrize("outer", [False, True])
+async def test_file_progress_distinguishes_repeated_edit_from_real_work(
+    storage, tmp_path, outer
+):
+    from types import SimpleNamespace
+
+    from agentscope.tool import Bash
+    from runtime_helpers import file_middleware
+    from test_domain import identities
+    from test_workspace_service import make_workspace
+
+    _, _, alice, _ = await identities(storage)
+    svc = make_workspace(storage, tmp_path)
+    pid = (await svc.projects.create(alice, "loop"))["id"]
+    scope = SimpleNamespace(user_id=alice.user_id, project_id=pid, session_id="test")
+    files = file_middleware(svc.changes, scope)
+    work = svc.files.area_root(alice.user_id, pid, "work")
+    work.mkdir(parents=True, exist_ok=True)
+    (work / "item.txt").write_text("old")
+    edit = """python3 -c 'from pathlib import Path; p=Path("item.txt"); p.write_text(p.read_text().replace("old","new"))'"""
+    commands = ["printf x >> log.txt"] * 12 + [edit] * 12
+    results, _, end = await run_native(
+        Bash(cwd=work),
+        [{"command": c, "description": str(i)} for i, c in enumerate(commands)],
+        files=files,
+        outer=outer,
+    )
+    assert (work / "log.txt").read_text() == "x" * 12
+    assert (work / "item.txt").read_text() == "new"
+    assert [r.state for r in results] == ["success"] * 18 + ["interrupted"]
+    assert results[-1].metadata["tool_loop"]["detector"] == "unchanged_write"
+    assert end == "error"
+
+
+async def test_empty_read_ignores_stderr_discard_but_not_side_effects(tmp_path):
+    from agentscope.tool import Bash
+
+    (tmp_path / "input").write_text("match\n")
+    calls = [
+        {"command": f"grep match input | sed -n {i},{i + 1}p 2>/dev/null"}
+        for i in range(5, 11)
+    ]
+    results, _, _ = await run_native(Bash(cwd=tmp_path), calls)
+    assert results[-1].metadata["tool_loop"]["detector"] == "empty_read"
+
+
+async def test_grep_no_matches_counts_empty_pages_but_not_new_patterns(tmp_path):
+    from agentscope.tool import Grep
+
+    (tmp_path / "input").write_text("a\n")
+    calls = [
+        {"path": str(tmp_path), "pattern": q, "offset": i}
+        for i, q in enumerate(["first"] * 4 + ["second"] * 6)
+    ]
+    results, _, _ = await run_native(Grep(), calls)
+    assert [r.state for r in results] == ["success"] * 9 + ["error"]
+    assert results[-1].metadata["tool_loop"]["detector"] == "empty_read"
+
+
+async def test_repeated_shell_with_unverified_effect_warns_without_stopping(tmp_path):
+    from agentscope.tool import Bash
+
+    results, prompts, end = await run_native(
+        Bash(cwd=tmp_path), [{"command": "printf x >> log"}] * 12
+    )
+    assert len(results) == 12 and end == "completed"
+    assert "请先核实实际进展" in prompts[5]
+    assert (tmp_path / "log").read_text() == "x" * 12
+
+
+async def test_write_diff_proves_no_change_with_custom_limit(tmp_path):
+    from agentscope.tool import Write
+
+    path = tmp_path / "doc"
+    calls = [
+        {"file_path": str(path), "content": text} for text in ("a", "b", "b", "b", "b")
+    ]
+    results, _, end = await run_native(
+        Write(), calls, settings={"unchangedWriteLimit": 2}
+    )
+    assert [r.state for r in results] == ["success"] * 4 + ["interrupted"]
+    assert results[-1].metadata["tool_loop"]["detector"] == "unchanged_write"
+    assert end == "error"
+
+
+@pytest.mark.parametrize("missing", ["before_partial", "after_partial", "failed"])
+async def test_incomplete_scan_is_not_evidence_of_an_unchanged_write(
+    tmp_path, monkeypatch, missing
+):
+    from contextlib import asynccontextmanager
+
+    from egis_agentkit.service.project._file_manager import ProjectFileManager
+
+    manager = ProjectFileManager(None, tmp_path)
+
+    @asynccontextmanager
+    async def locked(_):
+        yield None
+
+    async def observe(*args, before=None, **kwargs):
+        if missing == "failed" and before is not None:
+            raise OSError("scan unavailable")
+        partial = "before_partial" if before is None else "after_partial"
+        return {}, missing == partial
+
+    monkeypatch.setattr(manager, "locked", locked)
+    monkeypatch.setattr(manager, "_observe_locked", observe)
+    async with manager.track_changes("user", "project", "session", "reply") as result:
+        pass
+    assert "changed" not in result
+
+
+async def test_empty_read_streak_resets_when_the_model_uses_new_information(tmp_path):
+    from agentscope.tool import Bash
+
+    (tmp_path / "input").write_text("line\n")
+    calls = [
+        {"command": f"sed -n '{line}p' input"} for line in [2, 3, 4, 5, 1, 6, 7, 8, 9]
+    ]
+    results, prompts, end = await run_native(Bash(cwd=tmp_path), calls)
+    assert end == "completed" and all(r.state == "success" for r in results)
+    assert "次空读" in prompts[4] and "次空读" not in prompts[5]

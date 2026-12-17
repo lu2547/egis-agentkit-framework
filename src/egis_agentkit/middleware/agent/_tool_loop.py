@@ -18,7 +18,16 @@ from agentscope.message import (
     ToolResultState,
 )
 from agentscope.middleware import MiddlewareBase
-from agentscope.tool import Bash, Read, TaskGet, TaskList, ToolResponse, Write
+from agentscope.tool import (
+    Bash,
+    Edit,
+    Grep,
+    Read,
+    TaskGet,
+    TaskList,
+    ToolResponse,
+    Write,
+)
 from agentscope.types import ErrorInfo, ErrorType, ReplyFinishedReason
 
 from egis_agentkit.client.nacos._settings import ToolLoopConfig
@@ -27,10 +36,13 @@ from egis_agentkit.core.agent._image_review import (
     REPEATED_READS,
     has_new_review_note,
 )
+from egis_agentkit.core.agent._tool_progress import TOOL_LOOP_STATE as _STATE_KEY
+from egis_agentkit.core.agent._work_rules import append_system_section
 
 logger = logging.getLogger(__name__)
-_STATE_KEY = "egis_tool_loop"
 _RULES = {
+    "empty_read": "连续读取同一来源但没有内容",
+    "unchanged_write": "重复写入但文件内容没有变化",
     "image_review_no_progress": "持续重复读取本轮已返回且内容相同的图片",
     "terminal_error": "重复返回相同的终态错误",
     "repeat_no_progress": "连续返回相同结果",
@@ -44,6 +56,115 @@ def _fingerprint(value):
         value, sort_keys=True, separators=(",", ":"), ensure_ascii=True
     )
     return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+# Only normalize numeric print ranges. Keep the whole upstream command or
+# literal file name, including any search expression, in the source identity.
+_SED_WINDOW = re.compile(
+    r"sed\s+-n\s+(?:-e\s+)?"
+    r"""(?P<quote>['"]?)\d+(?:,\d+)?p(?P=quote)"""
+    r"""(?:\s+(?P<file>[\w./-]+|'[^'\n]+'|"[^"$\\\x60\n]+"))?"""
+)
+
+
+async def _read_source(tool, args, key, read_only):
+    if isinstance(tool, Bash):
+        command = args.get("command")
+        if not isinstance(command, str):
+            return None
+        producer, pipe, tail = command.rpartition("|")
+        if match := _SED_WINDOW.fullmatch(tail.strip()):
+            path = match["file"]
+            if path and not pipe:
+                return _fingerprint(["sed", path])
+            if (
+                producer
+                and not path
+                and await tool.check_read_only({**args, "command": producer.strip()})
+            ):
+                return _fingerprint(["pipe", producer.strip()])
+        return key if read_only else None
+    if read_only and isinstance(tool, (Read, Grep)):
+        source = {
+            k: v for k, v in args.items() if k not in ("offset", "limit", "head_limit")
+        }
+        return _fingerprint([tool.name, source])
+    return None
+
+
+def _read_streak(history, source):
+    """Count completed text reads in dispatch order, stopping at any progress."""
+    if not source or not history or "empty" not in history[-1]:
+        return 0
+    last = history[-1]
+    count = 0
+    for row in reversed(history):
+        if row.get("source") != source or row.get("empty") != last["empty"]:
+            break
+        if not last["empty"] and row["result"] != last["result"]:
+            break
+        count += 1
+    return count
+
+
+def _shell_streak(history, *, require_scan):
+    if not history or "shell_result" not in history[-1]:
+        return 0
+    last = history[-1]
+    return sum(
+        1
+        for _ in takewhile(
+            lambda row: (
+                row["key"] == last["key"]
+                and row.get("shell_result") == last["shell_result"]
+                and row.get("project_changed") is not True
+                and (not require_scan or row.get("project_changed") is False)
+            ),
+            reversed(history),
+        )
+    )
+
+
+def _unchanged_writes(history, key):
+    if not history or history[-1]["key"] != key:
+        return 0
+    if history[-1].get("project_writer"):
+        return _shell_streak(history, require_scan=True)
+    return sum(
+        1
+        for _ in takewhile(
+            lambda row: (
+                row["key"] == key
+                and row.get("unchanged_write")
+                and not row.get("project_changed")
+            ),
+            reversed(history),
+        )
+    )
+
+
+def _progress_hint(history, settings):
+    last = history[-1]
+    if "shell_result" in last:
+        count = _shell_streak(history, require_scan=False)
+        if count >= settings.same_result_warning_limit:
+            return (
+                f"同一命令连续 {count} 次返回相同结果，请先核实实际进展，避免重复执行。"
+            )
+        return None
+    count = _read_streak(history, last.get("source"))
+    threshold = (
+        settings.empty_read_warning_limit
+        if last.get("empty")
+        else settings.same_result_warning_limit
+    )
+    if count >= threshold:
+        result = "空读" if last["empty"] else "读到相同内容"
+        return (
+            f"同一来源已连续 {count} 次{result}。请停止重复读取或移动行号，"
+            "根据已有内容继续任务，或改用其他来源核实。"
+        )
+    return None
 
 
 def _poll_progress(agent, tool, target, result):
@@ -89,7 +210,9 @@ def _alternating(history, key):
     return tail
 
 
-def _decision(history, key, poll, settings) -> tuple[str, int, bool] | None:
+def _decision(
+    history, key, poll, settings, source=None
+) -> tuple[str, int, bool] | None:
     """Return the detector name, completed call count and whether to stop."""
     matching = [row for row in reversed(history) if row["key"] == key]
     if matching and (code := matching[0].get("terminal")):
@@ -114,6 +237,15 @@ def _decision(history, key, poll, settings) -> tuple[str, int, bool] | None:
             if count >= settings.warning_limit:
                 return "poll_no_progress", count, False
             return None
+
+    if count := _read_streak(history, source):
+        if history[-1]["empty"] and count >= settings.empty_read_limit:
+            return "empty_read", count, True
+        if count >= settings.repeat_limit:
+            return "repeat_no_progress", count, True
+
+    if (count := _unchanged_writes(history, key)) >= settings.unchanged_write_limit:
+        return "unchanged_write", count, True
 
     if matching and (result := matching[0].get("result")):
         count = sum(
@@ -180,17 +312,32 @@ def _record_result(history, row, tool, args, read_only, agent, target, response)
     # Write reports the actual before/after diff. An empty diff on a
     # nonempty write proves identical bytes; an empty file may be newly created.
     unchanged_write = (
-        isinstance(tool, Write)
-        and args.get("content")
+        not failed
+        and (isinstance(tool, Edit) or isinstance(tool, Write) and args.get("content"))
         and response.metadata.get("diff") == ""
     )
-    if read_only or isinstance(tool, (TaskList, TaskGet)) or unchanged_write:
+    if unchanged_write:
+        row["unchanged_write"] = True
+    shell = isinstance(tool, Bash) and not read_only and not failed
+    if read_only or shell or isinstance(tool, (TaskList, TaskGet)) or unchanged_write:
         blocks = [
             b.model_dump(mode="json", exclude={"id", "created_at", "finished_at"})
             for b in response.content
         ]
         metadata = response.model_dump(mode="json", include={"metadata"})["metadata"]
-        row["result"] = _fingerprint([response.state, blocks, metadata])
+        row["shell_result" if shell else "result"] = _fingerprint(
+            [response.state, blocks, metadata]
+        )
+        if (
+            not failed
+            and "source" in row
+            and all(isinstance(b, TextBlock) for b in response.content)
+        ):
+            text = "".join(b.text for b in response.content).strip()
+            row["empty"] = not text or (
+                isinstance(tool, Grep)
+                and text == f"No matches found for pattern: {args.get('pattern')}"
+            )
 
 
 def _repeated_image_reads(agent, reply, tool, limit):
@@ -225,11 +372,33 @@ class ToolLoopMiddleware(MiddlewareBase):
     def __init__(self, settings: ToolLoopConfig):
         self.settings = settings
 
+    async def on_model_call(self, agent, input_kwargs, next_handler):
+        # Keep hints out of the stored tool output and its fingerprint.
+        state = agent.state.middle_context.get(_STATE_KEY)
+        if (
+            state
+            and state["reply_id"] == agent.state.reply_id
+            and state["history"]
+            and not state.get("blocked_read")
+            and not state.get("stop")
+            and (hint := _progress_hint(state["history"], self.settings))
+        ):
+            input_kwargs = {
+                **input_kwargs,
+                "messages": append_system_section(input_kwargs["messages"], hint),
+            }
+        return await next_handler(**input_kwargs)
+
     async def on_acting(self, agent, input_kwargs, next_handler):
         call = input_kwargs["tool_call"]
         tool = await agent.toolkit.get_tool(call.name)
         args = _json_loads_with_repair(call.input, tool.input_schema if tool else None)
-        key = _fingerprint([call.name, args])
+        # Bash's description is presentation text. Never strip application
+        # arguments of the same name from other tools.
+        key_args = args
+        if isinstance(tool, Bash):
+            key_args = {k: v for k, v in args.items() if k != "description"}
+        key = _fingerprint([call.name, key_args])
         target_field = self.settings.poll_tools.get(call.name)
         target = args.get(target_field)
         poll = _fingerprint([call.name, target]) if target_field else None
@@ -247,7 +416,9 @@ class ToolLoopMiddleware(MiddlewareBase):
             if isinstance(command, str) and (
                 match := re.fullmatch(r"(.+?)[ \t]+2>[ \t]*/dev/null[ \t]*", command)
             ):
-                read_only = await tool.check_read_only({**args, "command": match[1]})
+                args = {**args, "command": match[1]}
+                read_only = await tool.check_read_only(args)
+        source = None if poll else await _read_source(tool, args, key, read_only)
         ctx = agent.state.middle_context
         state = ctx.get(_STATE_KEY)
         if state is None or state["reply_id"] != agent.state.reply_id:
@@ -255,19 +426,35 @@ class ToolLoopMiddleware(MiddlewareBase):
         history = state["history"]
         # Admission and insertion contain no await. Concurrent results complete
         # their own row without rearranging dispatch order.
-        decision = _decision(history, key, poll, self.settings)
+        decision = _decision(history, key, poll, self.settings, source)
         reply = agent.state.get_reply_message(agent.name)
         repeated = _repeated_image_reads(agent, reply, tool, self.settings.repeat_limit)
         if repeated and not (decision and decision[2]):
             decision = "image_review_no_progress", repeated, True
         row = {"key": key, "call_id": call.id}
+        if source:
+            row["source"] = source
+        # Same output alone cannot prove a shell command has no side effects.
+        # Carry evidence of a prior project write through a consecutive run.
+        if (
+            history
+            and history[-1]["key"] == key
+            and "shell_result" in history[-1]
+            and (
+                history[-1].get("project_changed") or history[-1].get("project_writer")
+            )
+        ):
+            row["project_writer"] = True
+        blocked_read = state.pop("blocked_read", None)
         if decision and "stop" not in state:
             detector, count, critical = decision
             event = {"detector": detector, "count": count, "tool": call.name}
+            block_read = detector == "empty_read" and blocked_read != source
             warning_key = [detector, key]
             if critical or not any(r.get("warning") == warning_key for r in history):
+                log_event = "tool_loop.stop" if critical else "tool_loop.warning"
                 logger.warning(
-                    "tool_loop.stop" if critical else "tool_loop.warning",
+                    "tool_loop.block" if block_read else log_event,
                     extra={
                         "context": {
                             **event,
@@ -277,6 +464,24 @@ class ToolLoopMiddleware(MiddlewareBase):
                     },
                 )
                 row["warning"] = warning_key
+            if block_read:
+                # Suppress this path but give the model a chance to finish the
+                # task. Repeating the blocked request trips the reply breaker.
+                state["blocked_read"] = source
+                yield ToolResponse(
+                    id=call.id,
+                    state=ToolResultState.ERROR,
+                    content=[
+                        TextBlock(
+                            text=(
+                                f"同一来源连续 {count} 次空读，已拦截本次读取。请换方法或使用已有结果，"
+                                "立即重复该读取将结束本轮回复。"
+                            )
+                        )
+                    ],
+                    metadata={"tool_loop": event},
+                )
+                return
             if critical:
                 state["stop"] = {
                     **event,
@@ -313,7 +518,14 @@ class ToolLoopMiddleware(MiddlewareBase):
                 ):
                     reply.metadata[REPEATED_READS] = 0
                 _record_result(
-                    history, row, tool, args, read_only, agent, target, chunk
+                    history,
+                    row,
+                    tool,
+                    args,
+                    read_only or bool(source),
+                    agent,
+                    target,
+                    chunk,
                 )
             yield chunk
 
